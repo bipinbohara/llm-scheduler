@@ -208,6 +208,22 @@ def http_response(response):
     call["http_attempts"].append(record)
 
 
+def observe_http_result(started, usage):
+    """Complete an individual transport attempt, including failures before headers."""
+    context = CALL.get()
+    if context is None:
+        return
+    trace, call, pending = context
+    if pending:
+        finish_http_attempts(context)
+        pending.clear()
+    if not call["http_attempts"]:
+        return
+    fields = call["http_attempts"][-1]["attributes"]
+    fields.update(send_seconds=time.perf_counter() - started, provider_usage=usage or None)
+    trace.event("http_result", **fields)
+
+
 def finish_http_attempts(context):
     trace, call, pending = context
     for record in pending.values():

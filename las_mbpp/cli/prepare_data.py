@@ -7,14 +7,14 @@ from urllib.request import urlopen
 from datasets import load_dataset
 
 from las_mbpp.benchmarks import (
-    DATASETS, MBPP_RELEASE_URL, load_official_problems, read_mbpp_release,
+    DATASETS, MBPP_RELEASE_URL, dataset_name, load_tasks, read_mbpp_release,
 )
 from las_mbpp.run_artifacts import atomic_write
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dataset", choices=DATASETS)
+    parser.add_argument("dataset", type=dataset_name, choices=(*DATASETS, "prm800k"))
     parser.add_argument("--mbpp-json", type=Path, help="Download a pinned upstream sanitized JSON file for offline use.")
     args = parser.parse_args()
     if args.mbpp_json and args.dataset != "mbpp":
@@ -37,13 +37,16 @@ def main() -> None:
             parser.error(f"Cannot prepare sanitized MBPP ({type(exc).__name__}). Check Hub access or use --mbpp-json PATH for the official Google Research copy.")
         print("MBPP splits:", ", ".join(f"{split} ({len(rows)})" for split, rows in dataset.items()))
         return
+    if args.dataset == "prm800k":
+        from las_mbpp.releases import release
+
+        print("Verified PRM800K grader at", release(args.dataset)[0])
+        return
     try:
-        problems, fingerprint = load_official_problems(args.dataset)
+        tasks = load_tasks(args.dataset, "test", limit=None, task_ids=None, native_loader=None)
     except (OSError, ValueError, RuntimeError) as exc:
-        parser.error(f"{exc} Check network access or seed the official EvalPlus cache.")
-    print(f"{args.dataset}: {len(problems)} official test problems cached.")
-    if fingerprint:
-        print(f"Official release fingerprint (MD5): {fingerprint}")
+        parser.error(f"Cannot prepare {args.dataset}: {exc}")
+    print(f"{args.dataset}: {len(tasks)} official test problems verified.")
 
 
 if __name__ == "__main__":

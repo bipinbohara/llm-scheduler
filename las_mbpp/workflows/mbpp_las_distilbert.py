@@ -10,7 +10,6 @@ import re
 import sys
 import threading
 import time
-import traceback
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -27,14 +26,16 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from las_mbpp.config import DEFAULT_GATE_CHECKPOINT, DEFAULT_RESULTS_DIR  # noqa: E402
 from las_mbpp.checkpoints import checkpoint_identity
-from las_mbpp.benchmarks import add_dataset_argument, evaluate_plus_suite, final_benchmark_score, load_tasks, sanitized_mbpp_records
+from las_mbpp.benchmarks import add_dataset_argument, generation_args, sanitized_mbpp_records
+from las_mbpp.scoring import stage_check
+from las_mbpp.workflows.submission import configure_benchmark, probe_models, run_submission, select_tasks
 from las_mbpp.evaluation import run_native_evaluation
-from las_mbpp.local_models import LocalChatClient, get_local_model, positive_int
-from las_mbpp.telemetry import HTTP_HOOKS, event, model_node, observe, span, submit
+from las_mbpp.local_models import BindingError, LocalChatClient, bindings, get_local_model, positive_int
+from las_mbpp.telemetry import HTTP_HOOKS, event, model_node, observe, submit
 from las_mbpp.run_artifacts import RunArtifacts, TracedClient, add_run_arguments, public_url, url_secrets
 from las_mbpp.prompts import (  # noqa: E402
-    CODING_SYSTEM_PROMPT,
-    CONSENSUS_SYSTEM_PROMPT,
+    worker_system,
+    consensus_system,
     build_consensus_prompt,
     build_debate_initial_prompt,
     build_debate_revision_prompt,
@@ -272,11 +273,14 @@ def compute_spec_adherence_score(
         fn_ok = True
     checks.append(1.0 if fn_ok else 0.0)
 
-    try:
-        ast.parse(code_text)
-        ast_ok = True
-    except SyntaxError:
-        ast_ok = False
+    if row.get("exec_status") == "Public format check" and not fn_name:
+        ast_ok = not row.get("exec_error")
+    else:
+        try:
+            ast.parse(code_text)
+            ast_ok = True
+        except (SyntaxError, RecursionError):
+            ast_ok = False
     checks.append(1.0 if ast_ok else 0.0)
 
     tests_passed = normalized["tests_passed"]
@@ -291,7 +295,7 @@ def compute_spec_adherence_score(
     checks.append(1.0 if numeric_ok else 0.0)
 
     if stage_name == "consensus":
-        selected_ok = bool(selected_agent and re.fullmatch(r"[ABC]", selected_agent))
+        selected_ok = bool(selected_agent and re.fullmatch(r"[A-Z]" if row.get("exec_status") == "Public format check" else r"[ABC]", selected_agent))
         checks.append(1.0 if selected_ok else 0.0)
 
     return float(sum(checks) / len(checks))
@@ -510,14 +514,17 @@ def _build_las_prompt(
         "error_correction": "Fix code using testing feedback.",
     }
     role = stage_roles.get(stage_name, "Generate or refine solution code.")
+    goal = "You are solving a programming problem. The final goal is to produce a correct\nPython function that passes all tests."
+    if "dataset" in task:
+        role = stage_name.replace("_", " ")
+        goal = "Check the response against the public task and its output contract.\n" + task["description"]
     syntax_text = "passed" if syntax_check_passed else "failed"
     artifact = (code_snippet or "").strip()
     if len(artifact) > 2000:
         artifact = artifact[:2000] + "\n# ... [truncated]"
     return (
         "[Task]\n"
-        "You are solving a programming problem. The final goal is to produce a correct\n"
-        "Python function that passes all tests.\n\n"
+        f"{goal}\n\n"
         "[Current step]\n"
         f'agent_name: "{agent_name}"\n'
         f'agent_role: "{role}"\n'
@@ -795,120 +802,20 @@ def strip_to_code(raw: str, expected_name: Optional[str] = None) -> str:
     return code.strip()
 
 
-def _summarize_failures(failures: List[Dict[str, Any]], max_items: int = 5) -> str:
-    if not failures:
-        return "All tests passed."
-    lines = []
-    for item in failures[:max_items]:
-        lines.append(
-            f"Test #{item.get('index', 0) + 1}: {item.get('error_type', 'Error')} | "
-            f"{item.get('error_message', '')} | {item.get('test_case', '')}"
-        )
-    if len(failures) > max_items:
-        lines.append(f"... ({len(failures) - max_items} more failures omitted)")
-    return "\n".join(lines)
-
-
-def _evaluate_code_worker(code: str, setup_code: str, tests: List[str]) -> Dict[str, Any]:
-    namespace: Dict[str, Any] = {}
-    failures: List[Dict[str, Any]] = []
-    tests = tests or []
-    total_count = len(tests)
-
-    try:
-        if not code.strip():
-            raise SyntaxError("Empty candidate.")
-        ast.parse(code)
-    except SyntaxError as exc:
-        tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-        return {
-            "pass_count": 0,
-            "total_count": total_count,
-            "passed_all": False,
-            "exec_status": "Compilation failed.",
-            "exec_error": f"Syntax error: {exc}",
-            "failures": [],
-            "feedback_text": f"Syntax error: {exc}\n{tb}",
-        }
-
-    try:
-        if setup_code:
-            exec(setup_code, namespace)
-        exec(code, namespace)
-    except Exception as exc:  # noqa: BLE001
-        tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-        return {
-            "pass_count": 0,
-            "total_count": total_count,
-            "passed_all": False,
-            "exec_status": "Runtime failure before tests.",
-            "exec_error": f"Execution failed: {exc}",
-            "failures": [],
-            "feedback_text": f"Execution failed: {exc}\n{tb}",
-        }
-
-    pass_count = 0
-    for idx, test in enumerate(tests):
-        try:
-            exec(test, namespace)
-            pass_count += 1
-        except AssertionError as exc:
-            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-            failures.append(
-                {
-                    "index": idx,
-                    "test_case": test,
-                    "error_type": "AssertionError",
-                    "error_message": str(exc),
-                    "traceback": tb,
-                }
-            )
-        except Exception as exc:  # noqa: BLE001
-            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-            failures.append(
-                {
-                    "index": idx,
-                    "test_case": test,
-                    "error_type": type(exc).__name__,
-                    "error_message": str(exc),
-                    "traceback": tb,
-                }
-            )
-
-    passed_all = pass_count == total_count and not failures
-    if total_count == 0:
-        exec_status = "No official tests provided."
-        passed_all = True
-    elif passed_all:
-        exec_status = "All tests passed."
-    else:
-        exec_status = "Completed with failing tests."
-
-    return {
-        "pass_count": pass_count,
-        "total_count": total_count,
-        "passed_all": passed_all,
-        "exec_status": exec_status,
-        "exec_error": None,
-        "failures": failures,
-        "feedback_text": _summarize_failures(failures),
-    }
-
-
 @observe("grader.evaluate_candidate", "grading")
 def evaluate_code(
     task: Dict[str, Any], raw_completion: str, timeout_sec: float = DEFAULT_EVAL_TIMEOUT,
     *, source_call_id: str | None = None, stage: str | None = None,
 ) -> Dict[str, Any]:
+    if "dataset" in task:
+        return stage_check(task, raw_completion)
     expected_name = task.get("function_name")
     code = strip_to_code(raw_completion, expected_name=expected_name)
-    if "evalplus" in task:
-        return evaluate_plus_suite(task, code, "base")
     tests = task.get("evaluation_tests", task.get("tests", [])) or []
     t0 = time.perf_counter()
     try:
         result = run_native_evaluation(
-            _evaluate_code_worker, code, task.get("setup_code", "") or "", list(tests), timeout_sec,
+            code, task.get("setup_code", "") or "", list(tests), timeout_sec, private="evaluation_tests" in task,
         )
     except TimeoutError:
         result = {
@@ -920,6 +827,8 @@ def evaluate_code(
             "failures": [],
             "feedback_text": "Evaluation timed out.",
         }
+    except RuntimeError:
+        raise
     except Exception as exc:  # noqa: BLE001
         result = {
             "pass_count": 0,
@@ -1251,6 +1160,8 @@ def _parallel_calls(
             req = requests[agent]
             try:
                 results[agent] = fut.result()
+            except BindingError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 est_input = _estimate_tokens(req["system_prompt"]) + _estimate_tokens(req["user_prompt"])
                 results[agent] = {
@@ -1276,10 +1187,11 @@ def create_llm_client(
     anthropic_base_url: Optional[str],
     ark_api_key: Optional[str],
     ark_base_url: Optional[str],
+    registry=None,
 ) -> LLMClient:
     backend = (llm_api or DEFAULT_LLM_API).strip().lower()
     if backend == "local":
-        return LocalChatClient(max_tokens=max_tokens, temperature=temperature)
+        return LocalChatClient(max_tokens=max_tokens, temperature=temperature, registry=registry)
     if backend in {"minimax", "anthropic"}:
         if not anthropic_api_key:
             raise RuntimeError(
@@ -1328,7 +1240,7 @@ def _parse_consensus_choice(raw_text: str, valid_agents: List[str]) -> Tuple[Opt
                     letter = m.group(0).upper()
                     if letter in valid_agents:
                         return letter, reason
-    m = re.search(r"\b([A-C])\b", raw_text or "", flags=re.I)
+    m = re.search(rf"\b([{''.join(valid_agents)}])\b", raw_text or "", flags=re.I)
     if m:
         letter = m.group(1).upper()
         if letter in valid_agents:
@@ -1553,17 +1465,18 @@ def _append_testing_and_error_correction(
     rows[-1]["route_applied"] = bool(route_action)
 
     correction_prompt = build_error_correction_prompt(
+        benchmark=task if "dataset" in task else None,
         task_description=task["description"],
         function_stub=task["prompt_stub"],
         function_name_from_tests=task["function_name"],
         verified_code=base_code,
-        test_feedback=build_test_feedback(testing_eval),
+        test_feedback=testing_eval["feedback_text"] if "dataset" in task else build_test_feedback(testing_eval),
         tests=task["tests"],
         tests_preview_limit=tests_preview_limit,
     )
     correction_res = model_node(
         client, "error_correction", "error_correction_agent",
-        system_prompt=CODING_SYSTEM_PROMPT,
+        system_prompt=worker_system(task),
         user_prompt=correction_prompt,
         model=model,
     )
@@ -1579,7 +1492,7 @@ def _append_testing_and_error_correction(
             stage_name="error_correction",
             agent_name="error_correction_agent",
             model_name=model,
-            system_prompt=CODING_SYSTEM_PROMPT,
+            system_prompt=worker_system(task),
             input_prompt=correction_prompt,
             output_text=correction_res["output_text"],
             workflow_call_id=correction_res.get("_trace_call_id"),
@@ -1667,7 +1580,7 @@ def run_pipeline_for_task(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any], str]:
     rows: List[Dict[str, Any]] = []
     stage_index = 0
-    debate_agents = ["A", "B", "C"]
+    debate_agents = task.get("agents", ["A", "B", "C"])
     route_decision: Optional[RouteDecision] = None
 
     def _gate_one_row(
@@ -1717,6 +1630,7 @@ def run_pipeline_for_task(
     event("round", round_index=1, agents=[f"debate_agent_{agent}" for agent in debate_agents], edges=[])
     for agent in debate_agents:
         prompt = build_debate_initial_prompt(
+            benchmark=task if "dataset" in task else None,
             task_description=task["description"],
             function_stub=task["prompt_stub"],
             function_name_from_tests=task["function_name"],
@@ -1728,7 +1642,7 @@ def run_pipeline_for_task(
         )
         llm_res = model_node(
             client, "debate_initial", f"debate_agent_{agent}",
-            system_prompt=CODING_SYSTEM_PROMPT,
+            system_prompt=worker_system(task),
             user_prompt=prompt,
             model=model,
         )
@@ -1749,7 +1663,7 @@ def run_pipeline_for_task(
             stage_name="debate_initial",
             agent_name=f"debate_agent_{agent}",
             model_name=model,
-            system_prompt=CODING_SYSTEM_PROMPT,
+            system_prompt=worker_system(task),
             input_prompt=prompt,
             output_text=llm_res["output_text"],
             workflow_call_id=llm_res.get("_trace_call_id"),
@@ -1812,6 +1726,7 @@ def run_pipeline_for_task(
     for agent in debate_agents:
         peers = {a: initial_outputs[a]["code"] for a in debate_agents if a != agent}
         prompt = build_debate_revision_prompt(
+            benchmark=task if "dataset" in task else None,
             task_description=task["description"],
             function_stub=task["prompt_stub"],
             function_name_from_tests=task["function_name"],
@@ -1823,7 +1738,7 @@ def run_pipeline_for_task(
             include_official_test_examples=include_test_examples_in_previous_prompts,
         )
         final_debate_requests[agent] = {
-            "system_prompt": CODING_SYSTEM_PROMPT,
+            "system_prompt": worker_system(task),
             "user_prompt": prompt,
             "model": model,
         }
@@ -1852,7 +1767,7 @@ def run_pipeline_for_task(
                 stage_name="debate_final",
                 agent_name=f"debate_agent_{agent}",
                 model_name=model,
-                system_prompt=CODING_SYSTEM_PROMPT,
+                system_prompt=worker_system(task),
                 input_prompt=final_debate_requests[agent]["user_prompt"],
                 output_text=llm_res["output_text"],
                 workflow_call_id=llm_res.get("_trace_call_id"),
@@ -1868,7 +1783,7 @@ def run_pipeline_for_task(
 
     local_final = compute_local_agreement_for_codes([final_outputs[a]["code"] for a in debate_agents])
     for agent in debate_agents:
-        candidate_row = rows[-3 + debate_agents.index(agent)]
+        candidate_row = rows[-len(debate_agents) + debate_agents.index(agent)]
         route_decision = _gate_one_row(
             row=candidate_row,
             stage_name="debate_final",
@@ -1913,6 +1828,7 @@ def run_pipeline_for_task(
 
     candidate_codes = {agent: final_outputs[agent]["code"] for agent in debate_agents}
     consensus_prompt = build_consensus_prompt(
+        benchmark=task if "dataset" in task else None,
         task_description=task["description"],
         function_stub=task["prompt_stub"],
         function_name_from_tests=task["function_name"],
@@ -1923,7 +1839,7 @@ def run_pipeline_for_task(
     )
     consensus_res = model_node(
         client, "consensus", "consensus_agent",
-        system_prompt=CONSENSUS_SYSTEM_PROMPT,
+        system_prompt=consensus_system(task),
         user_prompt=consensus_prompt,
         model=model,
     )
@@ -1954,7 +1870,7 @@ def run_pipeline_for_task(
             stage_name="consensus",
             agent_name="consensus_agent",
             model_name=model,
-            system_prompt=CONSENSUS_SYSTEM_PROMPT,
+            system_prompt=consensus_system(task),
             input_prompt=consensus_prompt,
             output_text=consensus_res["output_text"],
             workflow_call_id=consensus_res.get("_trace_call_id"),
@@ -2011,6 +1927,7 @@ def run_pipeline_for_task(
         return rows, final_eval, final_code
 
     reflection_prompt = build_reflection_prompt(
+        benchmark=task if "dataset" in task else None,
         task_description=task["description"],
         function_stub=task["prompt_stub"],
         function_name_from_tests=task["function_name"],
@@ -2018,7 +1935,7 @@ def run_pipeline_for_task(
     )
     reflection_res = model_node(
         client, "reflection", "reflection_agent",
-        system_prompt=CODING_SYSTEM_PROMPT,
+        system_prompt=worker_system(task),
         user_prompt=reflection_prompt,
         model=model,
     )
@@ -2034,7 +1951,7 @@ def run_pipeline_for_task(
             stage_name="reflection",
             agent_name="reflection_agent",
             model_name=model,
-            system_prompt=CODING_SYSTEM_PROMPT,
+            system_prompt=worker_system(task),
             input_prompt=reflection_prompt,
             output_text=reflection_res["output_text"],
             workflow_call_id=reflection_res.get("_trace_call_id"),
@@ -2089,6 +2006,7 @@ def run_pipeline_for_task(
         return rows, final_eval, final_code
 
     verification_prompt = build_verification_prompt(
+        benchmark=task if "dataset" in task else None,
         task_description=task["description"],
         function_stub=task["prompt_stub"],
         function_name_from_tests=task["function_name"],
@@ -2099,7 +2017,7 @@ def run_pipeline_for_task(
     )
     verification_res = model_node(
         client, "verification", "verification_agent",
-        system_prompt=CODING_SYSTEM_PROMPT,
+        system_prompt=worker_system(task),
         user_prompt=verification_prompt,
         model=model,
     )
@@ -2115,7 +2033,7 @@ def run_pipeline_for_task(
             stage_name="verification",
             agent_name="verification_agent",
             model_name=model,
-            system_prompt=CODING_SYSTEM_PROMPT,
+            system_prompt=worker_system(task),
             input_prompt=verification_prompt,
             output_text=verification_res["output_text"],
             workflow_call_id=verification_res.get("_trace_call_id"),
@@ -2222,18 +2140,6 @@ def load_mbpp_sanitized_tasks(
     return tasks
 
 
-def _parse_task_ids(raw: Optional[str]) -> Optional[set[int]]:
-    if not raw:
-        return None
-    ids: set[int] = set()
-    for part in raw.split(","):
-        chunk = part.strip()
-        if not chunk:
-            continue
-        ids.add(int(chunk))
-    return ids or None
-
-
 def _run_task_pipeline_job(
     *,
     run: RunArtifacts,
@@ -2255,15 +2161,19 @@ def _run_task_pipeline_job(
         traced_router = TracedClient(router_factory(), "router")
         start = time.perf_counter()
         try:
-            rows, final_eval, code = run_pipeline_for_task(
+            rows, final_eval, code, extra = run_submission(
+                run_pipeline_for_task,
                 run_id=run.run_id, task=task, client=traced, model=model, las_client=traced_router,
                 las_model=las_model, las_llm_api=las_llm_api, gate_scorer=gate_scorer,
                 gate_config=gate_config, history_tracker=history_tracker,
                 eval_timeout_sec=eval_timeout_sec, tests_preview_limit=tests_preview_limit,
                 include_test_examples_in_previous_prompts=include_test_examples_in_previous_prompts,
             )
-            extra = final_benchmark_score(task, code, final_eval)
+        except (BindingError, RuntimeError):
+            raise
         except Exception as exc:  # retain the native runner's per-task failure behavior
+            if "dataset" in task:
+                raise
             final_eval = {
                 "pass_count": 0,
                 "total_count": len(task.get("evaluation_tests", task["tests"])),
@@ -2291,7 +2201,7 @@ def parse_args() -> argparse.Namespace:
     )
     add_dataset_argument(ap)
     add_run_arguments(ap)
-    ap.add_argument("--splits", type=str, default="train,test", help="Comma-separated MBPP splits.")
+    ap.add_argument("--splits", type=str, default=None, help="Comma-separated MBPP splits.")
     ap.add_argument("--limit_per_split", type=int, default=None, help="Optional limit per split.")
     ap.add_argument("--task_ids", type=str, default=None, help="Optional comma-separated task_ids filter.")
     ap.add_argument("--model", type=str, default=DEFAULT_MODEL, help="Model name for selected LLM backend.")
@@ -2305,7 +2215,7 @@ def parse_args() -> argparse.Namespace:
             "or aliases anthropic/ark."
         ),
     )
-    ap.add_argument("--max_tokens", type=positive_int, default=DEFAULT_MAX_TOKENS, help="max_tokens per model call.")
+    ap.add_argument("--max_tokens", type=positive_int, default=None, help="max_tokens per model call.")
     ap.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE, help="Sampling temperature.")
     ap.add_argument(
         "--las_llm_api",
@@ -2450,15 +2360,18 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_GATE_THRESHOLD,
         help="Gate threshold for invoking LAS.",
     )
-    return ap.parse_args()
+    return generation_args(ap, DEFAULT_MAX_TOKENS)
 
 
 def main() -> None:
     args = parse_args()
-    splits = list(dict.fromkeys(s.strip() for s in args.splits.split(",") if s.strip()))
+    raw_splits = args.splits or ("train,test" if args.dataset == "mbpp" else "test")
+    splits = list(dict.fromkeys(s.strip() for s in raw_splits.split(",") if s.strip()))
     if not splits:
         splits = list(DEFAULT_SPLITS)
-    task_ids = _parse_task_ids(args.task_ids)
+    if args.grade_only:
+        selected = select_tasks(args, splits, load_mbpp_sanitized_tasks)
+        return RunArtifacts(args).replay([task for batch in selected for task in batch])
 
     anthropic_api_key = args.anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY")
     anthropic_base_url = args.anthropic_base_url or os.environ.get("ANTHROPIC_BASE_URL")
@@ -2476,17 +2389,18 @@ def main() -> None:
 
     secrets = [anthropic_api_key, ark_api_key, las_anthropic_api_key, las_ark_api_key]
     secrets.extend(url_secrets(anthropic_base_url, ark_base_url, las_anthropic_base_url, las_ark_base_url))
-    if args.llm_api == "local":
-        secrets.append(get_local_model(args.model).key())
-    if las_llm_api == "local":
-        secrets.append(get_local_model(las_model).key())
+    registry = bindings() if "local" in (args.llm_api, las_llm_api) else None
+    for backend, name in ((args.llm_api, args.model), (las_llm_api, las_model)):
+        if backend == "local":
+            binding = get_local_model(name, registry)
+            binding.endpoint()
+            secrets.append(binding.key())
+    if args.probe:
+        client = LocalChatClient(max_tokens=512, temperature=0, registry=registry)
+        return probe_models(*[(client, name) for backend, name in ((args.llm_api, args.model), (las_llm_api, las_model))
+                              if backend == "local"])
 
     with RunArtifacts(args, secrets) as run:
-        if args.llm_api == "local":
-            get_local_model(args.model).endpoint()
-        if las_llm_api == "local":
-            get_local_model(las_model).endpoint()
-
         gate_config = GateConfig(
             weight_distillbert=float(args.weight_distillbert),
             weight_local_agreement=float(args.weight_local_agreement),
@@ -2496,7 +2410,7 @@ def main() -> None:
         )
 
         worker_factory = partial(
-            create_llm_client,
+            create_llm_client, registry=registry,
             llm_api=args.llm_api,
             max_tokens=args.max_tokens,
             temperature=args.temperature,
@@ -2506,7 +2420,7 @@ def main() -> None:
             ark_base_url=ark_base_url,
         )
         router_factory = partial(
-            create_llm_client,
+            create_llm_client, registry=registry,
             llm_api=las_llm_api,
             max_tokens=las_max_tokens,
             temperature=las_temperature,
@@ -2516,8 +2430,7 @@ def main() -> None:
             ark_base_url=las_ark_base_url,
         )
         run.log("Initializing generation providers and LAS gate")
-        worker_factory()
-        router_factory()
+        worker, router = worker_factory(), router_factory()
         gate_scorer = get_or_create_gate_scorer(
             model_name=args.gate_model_name,
             checkpoint_path=None if args.untrained_gate else args.gate_checkpoint_path,
@@ -2525,11 +2438,7 @@ def main() -> None:
             seed=args.gate_seed,
         )
         run.log("Loading evaluation dataset")
-        tasks_by_split = [
-            load_tasks(args.dataset, split, limit=args.limit_per_split, task_ids=task_ids,
-                       native_loader=load_mbpp_sanitized_tasks)
-            for split in splits
-        ]
+        tasks_by_split = select_tasks(args, splits, load_mbpp_sanitized_tasks)
         tasks = [task for split_tasks in tasks_by_split for task in split_tasks]
         if not tasks:
             raise ValueError("No tasks matched. Check --splits, --task_ids and --limit_per_split.")
@@ -2539,7 +2448,7 @@ def main() -> None:
             checkpoint["path"] = str(args.gate_checkpoint_path.resolve())
         settings = {
             "workflow": "las_distilbert", "dataset": args.dataset, "splits": splits,
-            "limit_per_split": args.limit_per_split, "task_ids": sorted(task_ids) if task_ids else None,
+            "limit_per_split": args.limit_per_split, "task_ids": args.task_ids,
             "model": args.model, "llm_api": args.llm_api, "max_tokens": args.max_tokens,
             "temperature": args.temperature, "las_llm_api": las_llm_api, "las_model": las_model,
             "las_max_tokens": las_max_tokens, "las_temperature": las_temperature,
@@ -2555,13 +2464,13 @@ def main() -> None:
             "anthropic_base_url": public_url(anthropic_base_url), "ark_base_url": public_url(ark_base_url),
             "las_anthropic_base_url": public_url(las_anthropic_base_url),
             "las_ark_base_url": public_url(las_ark_base_url),
-            "local_base_url": get_local_model(args.model).endpoint() if args.llm_api == "local" else "",
-            "las_local_base_url": get_local_model(las_model).endpoint() if las_llm_api == "local" else "",
+            "local_base_url": get_local_model(args.model, registry).endpoint() if args.llm_api == "local" else "",
+            "las_local_base_url": get_local_model(las_model, registry).endpoint() if las_llm_api == "local" else "",
         }
 
         history_tracker = AgentHistoryTracker()
         run.device = str(gate_scorer._device)
-        run.configure(settings, tasks)
+        configure_benchmark(run, args, settings, tasks, worker, router)
         run.save_router(
             lambda path: torch.save(gate_scorer._model.state_dict(), path),
             lambda path: gate_scorer._model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True), strict=True),
@@ -2585,6 +2494,7 @@ def main() -> None:
                 for future in as_completed(future_map):
                     rows, final_eval, code, calls, elapsed, extra, trace = future.result()
                     run.save(future_map[future], rows, final_eval, code, calls, elapsed, extra, trace)
+        run.grade_pending(tasks)
 
 
 if __name__ == "__main__":

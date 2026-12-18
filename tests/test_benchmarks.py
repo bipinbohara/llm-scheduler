@@ -1,0 +1,207 @@
+"""Boundary fixtures for public contracts, private grades and the native report."""
+
+import json
+import os
+import subprocess
+
+import pytest
+
+from las_mbpp import benchmarks, evaluation, planning, scoring
+from las_mbpp.experiment_report import benchmark_metrics, call_metrics, distribution, excel_cell
+from las_mbpp.math_grader import expression
+from las_mbpp.prompts import evidence
+from las_mbpp.releases import stage_database
+from las_mbpp.scoring import ballot, choice, grade, number, public_check, tally
+
+
+def metrics(dataset, grades):
+    rows = [{"summary": {"dataset": dataset}, "grade": g, "output_attempts": [{}]} for g in grades]
+    return benchmark_metrics(rows, len(rows))
+
+
+def test_strict_choice_decimal_and_medical():
+    assert choice("I considered A\nFinal choice: (b)", "ABCD") == "B"
+    assert choice("Answer:\nB", "ABCD") == "B"
+    for text in ("Answer: C.", "B because", "Answer: A\nAnswer: A", "<answer>B</answer>", "E"):
+        assert choice(text, "ABCD") is None
+    assert number("−.50") == number("-0.5")
+    assert number("1,200.00") == number("1200")
+    for text in ("12,00", "1e3", "5.", "about 42", "$2", "5 days", ""):
+        assert number(text) is None
+    with pytest.raises(ValueError):
+        grade({"dataset": "gsm8k", "private": "bad"}, "1")
+    task = dict(dataset="medxpertqa-text", options="ABCDE", private=dict(label="E", question_type="Reasoning"))
+    a, b = grade(task, "(e)"), grade(task, "F")
+    assert a["correct"] and not b["valid_answer"]
+    assert metrics(task["dataset"], [a, b])["by_question_type"]["Reasoning"]["accuracy"] == 0.5
+
+
+def test_selection_and_balanced_sampling(monkeypatch):
+    tasks = [dict(task_id=i, private={"subject": i % 57}) for i in range(57 * 30)]
+    selected = benchmarks.balanced_mmlu(tasks)
+    assert len({t["task_id"] for t in selected}) == 1425
+    assert set(benchmarks.Counter(t["private"]["subject"] for t in selected[:500]).values()) == {8, 9}
+    monkeypatch.setattr(benchmarks, "release", lambda _: (None, "hash"))
+    monkeypatch.setattr(benchmarks, "project", lambda *_: [benchmarks.task_row(x, x, "3") for x in "ab"])
+    monkeypatch.setitem(benchmarks.SIZES, "gsm8k", 2)
+    kwargs = dict(dataset="gsm8k", split="test", native_loader=None)
+    ordered = benchmarks.load_tasks(**kwargs, limit=0, task_ids=["b", "a"])
+    assert [r["task_id"] for r in ordered] == ["b", "a"]
+    for ids, limit in ((["b", "b"], 0), (["x"], 0), (["a"], 1), ([], 0), (None, -1)):
+        with pytest.raises(ValueError):
+            benchmarks.load_tasks(**kwargs, limit=limit, task_ids=ids)
+
+
+def test_vote_channel_complete_roster_and_task_weighting():
+    for raw in ("<think>a</think><answer>b</answer>", "draft</think>B", "Answer: B"):
+        assert ballot(raw, "AB") == "B"
+    for raw in ("<think>a</think>(B)", "</think></think>B", "a</think>Answer: B", "<think>B"):
+        assert ballot(raw, "AB") is None
+    votes = [dict(agent=a, label=v) for a, v in zip("ABC", "AAB", strict=True)]
+    assert tally("ABC", votes, "A")["strict_majority"]
+    assert not tally("ABC", votes[:2], "A")["complete"]
+    duplicate = tally("ABC", [*votes, votes[0]], "A")
+    assert duplicate["missing"] == 1 and duplicate["duplicates"] == ["A"]
+    assert not tally("ABC", votes + [dict(agent="D", label="A")], "A")["complete"]
+    assert tally("ABCD", votes + [dict(agent="D", label="B")], "A")["tie"]
+    grades = []
+    for agents, label in (("ABC", "A"), ("ABCD", "B")):
+        task = dict(dataset="hiddenbench-hidden", private="A", agents=agents, options="AB", vote_mode="strict")
+        group = [dict(agent=a, label=label) for a in agents]
+        grades.append(grade(task, "A", {"pre": group, "post": group}))
+    post = metrics(task["dataset"], grades)["post"]
+    assert post["mean"] == post["strict_majority"] == 0.5
+    assert post["pooled"] == 3 / 7
+
+
+def test_evidence_is_positional_and_separate_from_gold():
+    task = dict(dataset="hiddenbench-hidden", agents=["A", "B"], facts=["canary-a", "canary-b"])
+    assert evidence(task, "B", 2).endswith("\n- canary-b")
+    assert "canary-a" not in evidence(task, "B", 1)
+    task.update(dataset="hiddenbench-full")
+    assert evidence(task, "A", 0).endswith("canary-a\ncanary-b")
+    task.update(agents=["A"])
+    with pytest.raises(ValueError):
+        evidence(task, "A", 1)
+
+
+def test_reasoning_and_scheduling():
+    task = dict(dataset="masbench-reasoning", private="red red blue")
+    scores = metrics(task["dataset"], [grade(task, "red blue"), grade(task, "")])
+    assert scores["all_task_f1"] == .4 and scores["answered_f1"] == .8 and scores["exact_match"] == 0
+    assert grade(dict(task, private="red"), "Final answer: red")["f1"] == .5
+    assert not grade(task, "Final answer")["valid_answer"]
+    calendars = [[[1900, 1920]], [], [], [], []]
+    task = dict(dataset="masbench-scheduling", private=dict(calendars=calendars, solutions=[[192, 194]]))
+    assert grade(task, "Day 2 08:00–08:20")["correct"]
+    assert scoring.slot("Day 1 23:40-24:00") == 1420
+    assert scoring.slot("Day 1 8:00-8:20") is None
+    assert scoring.slot("Day 2 08:01-08:21") is None
+    calendars[-1].append([1939, 1940])
+    outcome = grade(task, "Day 2 08:00-08:20")
+    assert outcome["reference_slot_correct"] and not outcome["calendar_feasible"] and not outcome["correct"]
+
+
+def test_meeting_format_does_not_consult_constraints():
+    start = "You start at Park at 9:00AM."
+    meet = " You meet Lee for 10 minutes from 9:00AM to 9:10AM."
+    row = dict(constraints=[["Park", "9:00AM"], ["Lee", "Park", "9:00AM to 9:30AM", 10]],
+               golden_plan=[start, meet], dist_matrix={})
+    task = dict(dataset="natural-plan-meeting", private=row)
+    assert grade(task, start + meet.replace("10", "15"))["correct"]
+    invalid = grade(task, start + meet + " Broken.")
+    assert invalid["released_count_match"] and not invalid["correct"]
+    wrong = start.replace("Park", "Station")
+    assert public_check(task, wrong)[1] is None and not grade(task, wrong)["valid_answer"]
+    assert not grade(task, None)["correct"]
+
+
+def test_itinerary_shape_and_skipped_constraints(tmp_path):
+    day = dict.fromkeys(planning.FIELDS, "-")
+    day.update(days=1, current_city="From X To Y")
+    text = json.dumps([day])
+    assert planning.itinerary(text, 1)
+    for bad in (text.replace("1", "true"), text.replace("From X To Y", "from X"),
+                text.replace('"days": 1', '"days": 1, "days": 1'), "x" * 64001):
+        assert planning.itinerary(bad, 1) is None
+    query = dict(days=1, local_constraint=dict.fromkeys(planning.HARD))
+    common = dict.fromkeys(planning.COMMON, (True, "ok"))
+    result = planning.grade_travel([day], query, lambda *_: common, lambda *_: {"valid_cost": (False, "expensive")})
+    assert result["delivered"] and not result["correct"]
+    common["is_valid_information_in_sandbox"] = (False, "missing")
+    skipped = planning.grade_travel([day], query, lambda *_: common, lambda *_: pytest.fail("must skip"))
+    counts = metrics("travelplanner-sole", [result, skipped])["constraints"]
+    assert counts["valid_cost"]["failed"] == counts["valid_cost"]["not_checked"] == 1
+    assert counts["valid_cuisine"]["applicable"] == 0
+    import zipfile
+
+    path = tmp_path / "db.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        for prefix in ("a", "b"):
+            archive.writestr(f"{prefix}/database/accommodations/clean_accommodations_2022.csv", "")
+    with pytest.raises(ValueError):
+        stage_database(path, tmp_path / "db")
+
+
+def test_math_screen_and_timeout(monkeypatch):
+    assert expression(r"\boxed{\frac{1}{2}}") == r"\frac{1}{2}"
+    assert expression("(x]") and expression("[") and expression("$$3$$") == "3"
+    for invalid in ("x)", "1\n2", r"$\boxed{2}$", "a" * 4001, "{" * 26 + "}" * 26):
+        assert expression(invalid) is None
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired("math", 10)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        grade(dict(dataset="math500", private="3"), "2")
+
+
+def test_plus_preserves_generator_and_refuses_bad_entry():
+    pytest.importorskip("evalplus.sanitize")
+    code = "def gen():\n    yield 42\ndef target():\n    return next(gen())"
+    assert scoring.inspect_code("```python\n" + code + "\n```", "target") == (code, None)
+    for bad in ("", "def f(): pass", "async def target(): pass", "def target("):
+        assert scoring.inspect_code(bad, "target")[1]
+
+
+def test_sandbox_unavailable_fails_closed(monkeypatch):
+    evaluation.probe_grader.cache_clear()
+    monkeypatch.setattr(evaluation, "DOCKER", ["/nonexistent-docker"])
+    with pytest.raises(RuntimeError, match="isolated Docker"):
+        evaluation.probe_grader()
+
+
+def test_measurement_coverage_and_spreadsheet():
+    calls = [dict(provider_usage=dict(input_tokens=7, output_tokens=0), http_attempts=[{}, {}], retry_waits=[1])]
+    result = call_metrics(calls)
+    assert result["known_input_tokens"] == 7 and result["measured_total_tokens"] is None
+    assert result["provider_retry_seconds"] == 1 and result["http_retries"] == 1
+    counts = [{"attributes": {"provider_usage": dict(input_tokens=1, output_tokens=0)}}, {}]
+    result = call_metrics([{**calls[0], "http_attempts": counts}])
+    assert result["measured_total_tokens"] == 8 and result["known_input_tokens_covered_attempts"] == 2
+    assert distribution([False, 2])["mean"] == 2
+    assert excel_cell("=1") == "'=1" and len(excel_cell("x" * 40000)) == 32767
+
+
+@pytest.mark.skipif(not os.getenv("BENCHMARK_DATA_ROOT"), reason="requires isolated EvalPlus runtime")
+def test_polynomial_oracle_and_augmented_failure():
+    problem = dict(task_id="HumanEval/32", entry_point="find_zero", prompt="", atol=1e-6,
+                   canonical_solution="def find_zero(xs): return -xs[0] / xs[1]",
+                   base_input=[[[-1., 1.]]], plus_input=[[[-2., 1.]]])
+    task = dict(dataset="humaneval-plus", private=problem, function_name="find_zero", evalplus="humaneval")
+    both = grade(task, problem["canonical_solution"])
+    assert both["correct"] and both["suites"]["plus"]["passed"] == 1
+    base_only = grade(task, "def find_zero(xs): return 1.0")
+    assert base_only["evalplus_base_correct"] and not base_only["correct"]
+    assert base_only["suites"]["plus"]["status"] == "fail"
+
+
+@pytest.mark.skipif(not os.getenv("BENCHMARK_DATA_ROOT"), reason="requires pinned PRM800K sources")
+def test_pinned_math_graders():
+    directory = str(benchmarks.release("prm800k")[0])
+    task = dict(dataset="math500", private=r"(3,\frac{\pi}{2})", checker=directory)
+    assert grade(task, "(3,π/2)")["correct"]
+    assert not grade(task, "(π/2,3)")["correct"]
+    assert not grade(dict(task, private=r"\frac{1}{3}"), "0.333")["correct"]
+    assert grade(dict(dataset="math500", private="2"), "2")["correct"]
