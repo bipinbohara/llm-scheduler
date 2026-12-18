@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import sys
 
 import pytest
 
@@ -205,3 +206,28 @@ def test_pinned_math_graders():
     assert not grade(task, "(π/2,3)")["correct"]
     assert not grade(dict(task, private=r"\frac{1}{3}"), "0.333")["correct"]
     assert grade(dict(dataset="math500", private="2"), "2")["correct"]
+
+
+def test_prepare_continues_once_per_release_and_rejects_unmarked_data(monkeypatch, tmp_path):
+    from las_mbpp.cli import prepare_data
+    from las_mbpp.releases import release
+
+    selected = []
+
+    def prepare(name, path):
+        selected.append(name)
+        if name == "mmlu":
+            raise ValueError("unavailable")
+
+    monkeypatch.setattr(sys, "argv", ["prepare_data", "mmlu", "gsm8k", "gsm8k"])
+    monkeypatch.setattr(prepare_data, "prepare", prepare)
+    with pytest.raises(SystemExit) as error:
+        prepare_data.main()
+    assert error.value.code and selected == ["mmlu", "gsm8k"]
+    monkeypatch.setenv("BENCHMARK_DATA_ROOT", str(tmp_path))
+    path = tmp_path / "mmlu" / "test.parquet"
+    path.parent.mkdir()
+    path.write_bytes(b"foreign")
+    with pytest.raises(ValueError, match="Unexpected"):
+        release("mmlu")
+    assert path.read_bytes() == b"foreign" and not (path.parent / ".prepared").exists()

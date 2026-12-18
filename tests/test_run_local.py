@@ -445,3 +445,26 @@ def test_deferred_grade_timeout_and_signature(monkeypatch, tmp_path, local_endpo
     with pytest.raises(ValueError, match="Stale"):
         launch(monkeypatch, *args, "--resume", run.name)
     assert len(local_endpoint) == 10
+
+
+def test_failed_invocation_never_regenerates(monkeypatch, tmp_path, local_endpoint, replies):
+    from las_mbpp.benchmarks import task_row
+    from las_mbpp.workflows import submission
+
+    task = task_row("question", "Add two and three.", "5", dataset="gsm8k", split="test")
+    monkeypatch.setattr(submission, "load_tasks", lambda *a, **k: [task])
+    replies.update(content=lambda req: "invalid", statuses=[400])
+    launch(monkeypatch, "configs/mbpp_local_baseline.yaml", "--dataset", "gsm8k", "--output_dir", tmp_path,
+           "--format_retries", 1)
+    run, = (tmp_path / "gsm8k").iterdir()
+    row, = journal_rows(run / "experiment.tasks.jsonl")
+    assert len(local_endpoint) == 10 and len(row["output_attempts"]) == 1
+    assert row["summary"]["outcome"] == "execution_error" and row["grade"]["correct"] is None
+    assert json.loads((run / "experiment.json").read_text())["summary"]["accuracy"] is None
+
+
+def test_private_test_failure_does_not_return_hidden_assertions():
+    task = {"function_name": "increment", "tests": [], "evaluation_tests": ["assert increment(13791) == 13792"]}
+    grade = mbpp_baseline.evaluate_code(task, "def increment(x): return 0", timeout_sec=10)
+    assert not grade["passed_all"] and grade["feedback_text"] == "Private checks failed."
+    assert "13791" not in json.dumps(grade)
