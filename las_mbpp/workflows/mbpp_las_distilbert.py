@@ -808,7 +808,7 @@ def evaluate_code(
     *, source_call_id: str | None = None, stage: str | None = None,
 ) -> Dict[str, Any]:
     if "dataset" in task:
-        return stage_check(task, raw_completion)
+        return stage_check(task, raw_completion, stage)
     expected_name = task.get("function_name")
     code = strip_to_code(raw_completion, expected_name=expected_name)
     tests = task.get("evaluation_tests", task.get("tests", [])) or []
@@ -2371,7 +2371,7 @@ def main() -> None:
         splits = list(DEFAULT_SPLITS)
     if args.grade_only:
         selected = select_tasks(args, splits, load_mbpp_sanitized_tasks)
-        return RunArtifacts(args).replay([task for batch in selected for task in batch])
+        return RunArtifacts(args).replay([task for batch in selected for task in batch], args.compare_profile)
 
     anthropic_api_key = args.anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY")
     anthropic_base_url = args.anthropic_base_url or os.environ.get("ANTHROPIC_BASE_URL")

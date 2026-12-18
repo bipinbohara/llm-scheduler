@@ -11,6 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Thread
 
+from las_mbpp.local_models import unique_object
 from las_mbpp.telemetry import observe
 
 BASE = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
@@ -77,7 +78,7 @@ def _start(container, payload, timeout):
         if status or len(output) > 1_048_576 or thread.is_alive():
             raise RuntimeError(f"Isolated grader failed (exit {status})")
         try:
-            return json.loads(output)
+            return json.loads(output, object_pairs_hook=unique_object)
         except (ValueError, RecursionError) as exc:
             raise RuntimeError("Invalid isolated grader output") from exc
 
@@ -110,10 +111,15 @@ def run_native_evaluation(code, setup, tests, timeout, *, private=False):
         raise
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError("Isolated Python grader unavailable") from exc
-    if (not isinstance(result, dict) or type(result.get("pass_count")) is not int
+    fields = {"pass_count", "total_count", "passed_all", "exec_status", "exec_error", "failures", "feedback_text"}
+    if (not isinstance(result, dict) or result.keys() != fields
+            or type(result["pass_count"]) is not int or type(result["total_count"]) is not int
+            or not isinstance(result["exec_status"], str) or not isinstance(result["feedback_text"], str)
+            or not isinstance(result["exec_error"], (str, type(None))) or not isinstance(result["failures"], list)
+            or any(not isinstance(item, dict) for item in result["failures"])
             or not 0 <= result["pass_count"] <= len(tests) or result.get("total_count") != len(tests)
             or type(result.get("passed_all")) is not bool
-            or result["passed_all"] and result["pass_count"] != len(tests)):
+            or result["passed_all"] and (result["pass_count"] != len(tests) or result["failures"] or result["exec_error"])):
         raise RuntimeError("Inconsistent Python grade")
     if private:
         # Never send HumanEval assertions, exception messages or tracebacks back to a model.
@@ -127,9 +133,11 @@ def grade_plus(task, code):
     image = probe_grader(True)
     with grader_lease():
         result = _invoke(image, {"dataset": task["evalplus"], "problem": task["private"], "code": code}, 180)
-    for suite in ("base", "plus"):
-        row = result[suite]
-        if (row["status"] not in ("pass", "fail", "timeout")
+    if not isinstance(result, dict) or result.keys() != {"base", "plus"}:
+        raise RuntimeError("Invalid EvalPlus result")
+    for suite, row in result.items():
+        if (not isinstance(row, dict) or row.keys() != {"status", "total", "passed"}
+                or type(row["total"]) is not int or row["status"] not in ("pass", "fail", "timeout")
                 or row["total"] != len(task["private"][suite + "_input"])
                 or type(row["passed"]) is not int or not 0 <= row["passed"] <= row["total"]
                 or row["status"] == "pass" and row["passed"] != row["total"]):

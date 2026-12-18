@@ -24,7 +24,9 @@ import fcntl
 import pandas as pd
 
 from las_mbpp import journals
-from las_mbpp.experiment_report import benchmark_metrics, call_metrics, chrome_trace, excel_cell, summarize, workbook
+from las_mbpp.experiment_report import (
+    benchmark_metrics, call_metrics, chrome_trace, excel_cell, summarize, uncommitted_work, workbook,
+)
 from las_mbpp.local_models import LOCAL_MODELS, BindingError, positive_int
 from las_mbpp.telemetry import CALL, CURRENT, NODE, PARENT, TaskTrace, finish_http_attempts, span
 
@@ -33,6 +35,8 @@ def add_run_arguments(parser) -> None:
     parser.add_argument("--resume", metavar="RUN_ID", help="Resume an existing run under this dataset's output directory.")
     parser.add_argument("--grade_only", action="store_true",
                         help="With --resume, regrade saved benchmark predictions without inference or journal repair.")
+    parser.add_argument("--compare_profile", type=Path,
+                        help="During HiddenBench replay, compare to the other profile’s replay JSON by scenario ID.")
     parser.add_argument("--excel", "--export_excel", dest="excel", action="store_true", help="Export the analysis workbook.")
     parser.add_argument("--result_file", type=Path, help="Explicit consolidated JSON path. Companion files share its stem.")
     parser.add_argument("--export_every", type=positive_int, default=1, help="Write full snapshots every N committed tasks.")
@@ -314,6 +318,8 @@ class RunArtifacts:
         self.dataset_release_hashes = []
         self.initial_rng = random.getstate()
         self.resume_history = []
+        self.uncommitted = None
+        self.console_enabled = True
         if args.resume and args.overwrite:
             raise ValueError("--resume and --overwrite cannot be combined.")
         if not math.isfinite(self.period) or self.period < 0:
@@ -390,6 +396,26 @@ class RunArtifacts:
             self.lock.close()
             raise
 
+    def validate_record(self, record, selected):
+        item = record["item"]
+        key = (item["split"], item["task_id"])
+        summary = record["summary"]
+        if (type(key[1]) not in (str, int) or key in self.records or selected.get(key) != item
+                or summary["run_id"] != self.run_id or summary["dataset"] != self.dataset
+                or summary["split"] != key[0] or type(summary["task_id"]) is not type(key[1])
+                or summary["task_id"] != key[1]):
+            raise ValueError("Duplicate or unexpected task in inference journal")
+        if "output_attempts" in record:
+            if (record["run_id"] != self.run_id or record["split"] != key[0]
+                    or type(record["task_id"]) is not type(key[1]) or record["task_id"] != key[1]):
+                raise ValueError("Inconsistent prediction identity")
+            attempts = record["output_attempts"]
+            if (not attempts or [a["index"] for a in attempts] != list(range(1, len(attempts) + 1))
+                    or attempts[-1]["prediction"] != summary["final_code"]
+                    or attempts[-1]["retry_scheduled"] or any(not a["retry_scheduled"] for a in attempts[:-1])):
+                raise ValueError("Inconsistent output attempt history")
+        return key
+
     def configure(self, settings, tasks):
         self.settings = settings
         # Evidence is visible only to the assigned holder. Omit it from every journal and derived sink.
@@ -426,22 +452,20 @@ class RunArtifacts:
             if saved.get("result_stem") and records and settings.get("checkpoint") and not self.router_snapshot:
                 raise ValueError("The saved LAS run is missing its router snapshot identity.")
             attempts = set()
+            selected = {key: self.items[i] for key, i in self.indices.items()}
             for record in records:
-                item = record["item"]
-                if type(item["task_id"]) not in (str, int) or record.get("task_attempt") in attempts:
+                if record.get("task_attempt") in attempts:
                     raise ValueError("Invalid task ID or reused attempt")
                 if record.get("task_attempt"):
                     attempts.add(record["task_attempt"])
-                key = (item["split"], item["task_id"])
-                if (key not in self.indices or item != self.items[self.indices[key]] or key in self.records
-                        or record["summary"]["run_id"] != self.run_id):
-                    raise ValueError(f"Unexpected or duplicate task in {journal}: {key}")
+                key = self.validate_record(record, selected)
                 with self.guard:
                     self.records[key] = record
                 if not self.record_path(key).exists():
                     write_json(self.record_path(key), record)
                 if not self.record_path(key).with_suffix(".csv").exists():
                     self.export_task(key, record)
+            self.recover_work()
             self.last_commit = records[-1].get("committed_at") if records else None
             rng = records[-1].get("rng_state", self.initial_rng) if records else self.initial_rng
             random.setstate((rng[0], tuple(rng[1]), rng[2]))
@@ -495,6 +519,8 @@ class RunArtifacts:
             else:
                 self.log(f"Finished {self.run_id} | output: {self.path}")
             if self.configured or not self.resume:
+                if exc_type and self.configured:
+                    self.recover_work()
                 self.refresh_progress()
                 self.refresh_snapshot()
                 self.log("Final metrics " + json.dumps({
@@ -514,10 +540,11 @@ class RunArtifacts:
             with self.file("log").open("a", encoding="utf-8") as log:
                 log.write(line + "\n")
             if level != "DEBUG":
-                try:
-                    print(line, flush=True)
-                except BrokenPipeError:
-                    pass
+                if self.console_enabled:
+                    try:
+                        print(line, flush=True)
+                    except BrokenPipeError:
+                        self.console_enabled = False
                 with (self.path / "run.log").open("a", encoding="utf-8") as log:
                     log.write(line + "\n")
 
@@ -593,7 +620,7 @@ class RunArtifacts:
                     "active_stage_seconds": (clock - latest["start_monotonic_ns"]) / 1e9 if latest else None,
                 })
             last = next(reversed(self.records.values()), None)
-            current = active[0] if len(self.activity) == 1 else {}
+            current = active[0] if active else {}
             journals.append(self.journal_paths["heartbeat"], {
                 "schema_version": 1, "event": "run_heartbeat", "trigger": trigger, "timestamp": now(),
                 "run_id": self.run_id, "heartbeat_index": self.heartbeat_index, "phase": "evaluation",
@@ -678,11 +705,14 @@ class RunArtifacts:
         for field in ("input_tokens", "output_tokens", "total_tokens"):
             summary[field] = summary["measured_" + field]
         if score is not None:
-            summary.update(tests_passed=None, tests_total=None, format_valid=not attempts[-1]["output_format_error"],
+            checked = attempts[-1]
+            format_valid = (None if checked["execution_error"] else score["valid_answer"] if task.get("vote_mode") == "strict"
+                            else not checked["output_format_error"])
+            summary.update(tests_passed=None, tests_total=None, format_valid=format_valid,
                            vote_mode=task.get("vote_mode"), final_is_correct=score["correct"], valid_answer=score["valid_answer"],
                            grader_method=self.settings.get("math_grader", task["dataset"]),
                            extraction_method="public_contract", format_retries=len(attempts) - 1,
-                           extraction_status="invalid" if attempts[-1]["output_format_error"] else "extracted")
+                           extraction_status="unavailable" if format_valid is None else "extracted" if format_valid else "invalid")
         record = self.redact_task({
             **({"output_attempts": attempts} if score is not None else {}),
             **trace.fields, "schema_version": 1, "committed_at": now(), "rng_state": random.getstate(),
@@ -721,9 +751,9 @@ class RunArtifacts:
             f"wall={elapsed:.3f}s | {len(self.records)}/{len(self.items)} complete"
         )
 
-    def replay(self, tasks):
+    def replay(self, tasks, compare_profile=None):
         """Reconstruct a selected cohort without loading a model or modifying its inference journal."""
-        from las_mbpp.benchmarks import PLUS_NAMES
+        from las_mbpp.benchmarks import PLUS_NAMES, SELECTED_GRADES
         from las_mbpp.releases import sha256
         from las_mbpp.scoring import grade_prediction
 
@@ -735,45 +765,73 @@ class RunArtifacts:
             saved = json.loads(self.config_path.read_text())
             selected = {(t["split"], t["task_id"]): identity(t) for t in tasks}
             if (saved["run_id"] != self.run_id or saved["result_stem"] != self.stem
+                    or saved["settings"]["dataset"] != self.dataset
                     or saved["selected_items"] != list(selected.values()) or len(selected) != len(tasks)):
                 raise ValueError("Replay selection differs from the original run")
+            method = self.dataset
+            if self.dataset == "math500":
+                method = "prm800k" if tasks[0].get("checker") else "math-verify"
+                if saved["settings"].get("math_grader") != method:
+                    raise ValueError("Replay math grader does not match the selected assets")
             digest = sha256(source)
             records, tail = journals.recover(source)
             if tail:
                 raise ValueError("Incomplete journal tail. Resume the run to repair it before replay.")
             for record in records:
-                item = record["item"]
-                key = (item["split"], item["task_id"])
-                if (type(key[1]) not in (int, str) or key in self.records or selected.get(key) != item
-                        or record["summary"]["run_id"] != self.run_id):
-                    raise ValueError("Duplicate or unexpected replay item")
+                key = self.validate_record(record, selected)
                 self.records[key] = record
             results = []
-            for task in tasks:
+            # Standalone code grades follow submission order. PRM and planning follow the selection.
+            cohort = tasks
+            if self.dataset in PLUS_NAMES:
+                by_id = {(t["split"], t["task_id"]): t for t in tasks}
+                cohort = [by_id[key] for key in self.records]
+            selected_grades = self.dataset in SELECTED_GRADES and method != "math-verify"
+            for task in cohort:
                 key = (task["split"], task["task_id"])
                 row = self.records.get(key)
-                if not row and self.dataset in PLUS_NAMES:
-                    continue  # Standalone code scores apply only to submitted programs.
+                if not row and not selected_grades:
+                    continue
                 attempts = row["output_attempts"] if row else []
                 prediction = row["summary"]["final_code"] if row else None
                 votes = attempts[-1]["votes"] if attempts else {"pre": [], "post": []}
-                if row and row["grade"].get("execution_error"):
+                error = row["grade"].get("execution_error") if row else None
+                if error and self.dataset in ("natural-plan-meeting", "medxpertqa-text", "travelplanner-sole"):
+                    prediction = ""
+                if error and not selected_grades:
                     score = row["grade"]
                 else:
                     score = grade_prediction(task, prediction, votes)
                 results.append({"item": selected[key], "submitted": bool(row), "grade": score,
+                                "method_status": error or ("submitted" if row else "missing"),
                                 "summary": {"dataset": self.dataset, "format_retries": max(0, len(attempts) - 1),
                                             "vote_mode": task.get("vote_mode"),
-                                            "grader_method": saved["settings"].get("math_grader")}})
+                                            "grader_method": method}})
             metrics = benchmark_metrics(results, len(tasks)) if results else None
             if sha256(source) != digest:
                 raise ValueError("Source journal changed during replay")
             output = self.file("replay.json")
-            write_json(output, {"source": str(source), "source_sha256": digest, **self.provenance,
-                                "selected": len(tasks), "submitted": len(records), "graded": len(results),
-                                "metrics": metrics, "grades": [
-                                    {k: row[k] for k in ("item", "submitted", "grade")} for row in results
-                                ]})
+            report = {"source": str(source), "source_sha256": digest, **self.provenance,
+                      "dataset": self.dataset, "release_hash": tasks[0].get("release_hash"), "grader_method": method,
+                      "selected": len(tasks), "submitted": len(records), "graded": len(results),
+                      "metrics": metrics, "grades": [
+                          {k: row[k] for k in ("item", "submitted", "method_status", "grade")} for row in results
+                      ]}
+            if compare_profile:
+                from las_mbpp.experiment_report import compare_profiles
+
+                peer = compare_profile.read_bytes()
+                report["comparison"] = compare_profiles(report, json.loads(peer))
+                report["comparison"]["peer_sha256"] = hashlib.sha256(peer).hexdigest()
+            if output.exists():
+                prior = output.read_bytes()
+                if json.loads(prior) != report:
+                    prior_path = self.file(f"replay.{hashlib.sha256(prior).hexdigest()}.json")
+                    if not prior_path.exists():
+                        atomic_write(prior_path, lambda path: path.write_bytes(prior))
+            write_json(output, report)
+            if any(row["grade"].get("evaluation_error") for row in results):
+                raise RuntimeError(f"Unresolved evaluation error. Review the saved grades at {output}")
             print(f"Replayed {len(records)} submissions for {len(tasks)} selected tasks at {output}")
 
     def grade_pending(self, tasks):
@@ -784,6 +842,8 @@ class RunArtifacts:
         pending = {(task["split"], task["task_id"]): task for task in tasks
                    if self.records[task["split"], task["task_id"]]["grade"].get("evaluation_status") == "pending"}
         if not pending:
+            if self.file("grades.jsonl").exists() and self.file("grades.jsonl").stat().st_size:
+                raise ValueError("Stale grades without corresponding predictions")
             return
         source = self.journal_paths["tasks"]
         digest = sha256(source)
@@ -795,6 +855,8 @@ class RunArtifacts:
             if (key not in pending or key in grades or type(key[1]) not in (int, str)
                     or row["source_sha256"] != digest or row["signature"] != self.signature()):
                 raise ValueError("Stale, duplicate or foreign grade")
+            if grade_outcome(row["score"]) not in ("correct", "incorrect", "invalid"):
+                raise ValueError("Unresolved grade in completed grade journal")
             grades[key] = row
         for key, task in pending.items():
             record = self.records[key]
@@ -818,7 +880,7 @@ class RunArtifacts:
         if sha256(source) != digest:
             raise ValueError("Inference journal changed while grading")
         if any(record["grade"].get("evaluation_error") for record in self.records.values()):
-            raise RuntimeError("Unresolved grader timeout. Resume to grade saved predictions.")
+            raise RuntimeError("Unresolved evaluation error. Resume to grade saved predictions.")
 
     @cached_property
     def provenance(self):
@@ -851,8 +913,16 @@ class RunArtifacts:
                        "export_excel": self.excel, "heartbeat_seconds": self.period},
         }
 
+    def recover_work(self):
+        # The event tail was repaired when the writer locks were acquired. Stream large logs.
+        committed = {record.get("task_attempt") for record in self.records.values()}
+        with self.journal_paths["events"].open("rb") as stream:
+            self.uncommitted = uncommitted_work(map(json.loads, stream), committed)
+
     def refresh_progress(self):
         self.summary = summarize(list(self.records.values()), len(self.items) if self.configured else None)
+        if self.uncommitted and self.uncommitted["task_attempts"]:
+            self.summary["uncommitted_work"] = self.uncommitted
         metadata = self.metadata()
         write_json(self.file("summary.json"), {
             "schema_version": 1, "status": self.status, "metadata": metadata, "summary": self.summary,

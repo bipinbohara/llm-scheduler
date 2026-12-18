@@ -19,6 +19,7 @@ from las_mbpp.releases import release
 from las_mbpp.scoring import feasible, number
 
 PLUS_NAMES = {"mbpp-plus": "mbpp", "humaneval-plus": "humaneval"}
+SELECTED_GRADES = {"math500", "natural-plan-meeting", "medxpertqa-text", "travelplanner-sole"}
 SIZES = {
     "mbpp-plus": 378, "humaneval-plus": 164, "mmlu": 14042, "gsm8k": 1319, "math500": 500,
     "masbench-reasoning": 300, "masbench-scheduling": 200, "natural-plan-meeting": 1000,
@@ -75,6 +76,11 @@ def add_dataset_argument(parser):
 
 def generation_args(parser, native_limit):
     args = parser.parse_args()
+    if args.compare_profile and (not args.grade_only or not args.dataset.startswith("hiddenbench-")
+                                 or args.vote_mode == "decision"):
+        parser.error("--compare_profile needs --grade_only on HiddenBench with measured or strict votes")
+    if args.grade_only and (not args.resume or args.probe or args.dataset not in SIZES):
+        parser.error("--grade_only needs --resume with a benchmark dataset and cannot be combined with --probe")
     if args.max_tokens is None:
         extended = (*PLUS_NAMES, "natural-plan-meeting", "travelplanner-sole", "medxpertqa-text")
         args.max_tokens = native_limit if args.dataset not in SIZES else (4096 if args.dataset in extended else 1024)
@@ -229,7 +235,7 @@ def project(dataset, root):
                                    row["problem"] + "\nReturn only the final mathematical answer.", row["answer"])
                 elif dataset == "gsm8k":
                     match = re.search(r"(?m)^####\s*([-+\d,.]+)\s*$", row["answer"])
-                    if not row["question"].strip() or not match or number(match[1].replace(",", "")) is None:
+                    if not row["question"].strip() or not match or number(match[1]) is None:
                         raise ValueError("Invalid GSM8K reference or question")
                     yield task_row(f"gsm8k:test:{i}", row["question"].strip() + "\nReturn only the final number.",
                                    match[1].replace(",", ""))

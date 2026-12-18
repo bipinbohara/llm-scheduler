@@ -119,6 +119,9 @@ def span(name, kind="function", **fields):
 def event(event_name, **fields):
     trace = CURRENT.get()
     if trace is not None:
+        call = CALL.get()
+        if call:
+            fields.setdefault("call_id", call[1]["call_id"])
         trace.event(event_name, **fields)
 
 

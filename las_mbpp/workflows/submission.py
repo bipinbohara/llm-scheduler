@@ -6,8 +6,9 @@ import json
 import time
 from importlib.metadata import version
 
-from las_mbpp.benchmarks import PLUS_NAMES, SIZES, load_tasks
+from las_mbpp.benchmarks import PLUS_NAMES, SELECTED_GRADES, SIZES, load_tasks
 from las_mbpp.evaluation import probe_grader
+from las_mbpp.experiment_report import call_metrics
 from las_mbpp.local_models import LocalChatClient, get_local_model
 from las_mbpp.prompts import evidence, worker_system
 from las_mbpp.scoring import ballot, grade, subprocess_grade, tally
@@ -122,25 +123,29 @@ def run_submission(pipeline, *, task, client, model, **kwargs):
         if voters:
             votes["post"] = collect_votes(public, client, model, rows)
             if task["vote_mode"] == "strict":
-                reason = None if tally(task["agents"], votes["post"])["complete"] else "incomplete_ballots"
+                post = votes["post"]
+                # A dormant LAS slot or a failed send cannot be fixed by regenerating the answer.
+                eligible = len(post) == len(task["agents"]) and not any(v["error"] for v in post)
+                reason = "incomplete_post_ballot" if eligible and not tally(task["agents"], post)["complete"] else None
         for row in rows:
             row["output_attempt"] = index + 1
         all_rows.extend(rows)
         calls = [call for backend in (client, kwargs.get("las_client")) if backend
                  for call in backend.calls if call.get("output_attempt") == index + 1]
-        failed = any(not call["ok"] for call in calls) or any(row.get("api_error") for row in rows)
+        vote_errors = sum(bool(v["error"]) for group in votes.values() for v in group)
+        failed = (any(not c["ok"] and c["stage_name"] not in ("vote_pre", "vote_post") for c in calls)
+                  or any(row.get("api_error") for row in rows))
         retry = bool(reason and index < retries and not failed)
         snapshot = dict(index=index + 1, prediction=artifact, output_format_error=reason, retry_scheduled=retry,
                         elapsed_seconds=time.perf_counter() - started, votes=votes, execution_error=failed,
-                        call_ids=[call["call_id"] for call in calls])
+                        vote_errors=vote_errors, usage=call_metrics(calls), call_ids=[c["call_id"] for c in calls])
         attempts.append(snapshot)
         event("output_attempt", **snapshot)
         if not retry:
             break
     if failed:
         score = dict(correct=None, valid_answer=None, execution_error="provider_error")
-    elif task["dataset"] in PLUS_NAMES or task["dataset"] in (
-            "natural-plan-meeting", "travelplanner-sole", "medxpertqa-text", "math500"):
+    elif task["dataset"] in PLUS_NAMES or task["dataset"] in SELECTED_GRADES:
         score = dict(correct=None, valid_answer=None, evaluation_status="pending")
     else:
         score = grade(task, artifact, votes)

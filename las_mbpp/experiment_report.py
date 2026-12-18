@@ -60,6 +60,10 @@ def call_metrics(calls):
         "provider_retry_seconds": sum(sum(c.get("retry_waits", [])) for c in calls),
         "logical_calls": len(calls), "failed_calls": sum(call.get("ok") is False for call in calls),
         "http_attempts": sum(len(call.get("http_attempts", [])) for call in calls),
+        "http_status_counts": dict(Counter(
+            str(send.get("attributes", {}).get("status_code", "unavailable"))
+            for call in calls for send in call.get("http_attempts", [])
+        )),
         "http_covered_calls": sum(bool(call.get("http_attempts")) for call in calls),
         "http_retries": sum(max(0, len(call.get("http_attempts", [])) - 1) for call in calls),
         "finish_reason_covered_calls": sum(bool(call.get("finish_reason")) for call in calls),
@@ -68,6 +72,30 @@ def call_metrics(calls):
         **coverage(calls, "known_api_fees", lambda call: call.get("api_fee")),
         "call_seconds": distribution(call.get("wall_sec") for call in calls),
     }
+
+
+def uncommitted_work(events, committed):
+    """Recover interrupted calls by ID without counting completed task events a second time."""
+    attempts, calls, sends = set(), {}, {}
+    for row in events:
+        task = row.get("task_attempt")
+        if not task or task in committed:
+            continue
+        attempts.add(task)
+        event = row["event"]
+        if event in {"llm_call_started", "llm_call"}:
+            calls[row["call_id"]] = dict(row["call"])
+        elif event == "provider_retry" and row.get("call_id") in calls:
+            call = calls[row["call_id"]]
+            call["retry_waits"] = [*call.get("retry_waits", []), row["seconds"]]
+        elif event == "http_result" or (event in {"span_started", "span_finished"} and row["kind"] == "http_attempt"):
+            fields = row if event == "http_result" else row["attributes"]
+            sends.setdefault(fields["call_id"], {})[fields["attempt_id"]] = {"attributes": fields}
+    for key, call in calls.items():
+        if not call.get("http_attempts") and key in sends:
+            call["http_attempts"] = list(sends[key].values())
+    return {"task_attempts": len(attempts), "unfinished_calls": sum("ok" not in c for c in calls.values()),
+            **call_metrics(list(calls.values()))}
 
 
 def summarize(records, planned):
@@ -101,7 +129,8 @@ def summarize(records, planned):
         "invalid_tasks": sum(row["outcome"] == "invalid" for row in samples),
         "accuracy": correct / scored if scored else None,
         "scored_tasks": scored, "score_coverage": scored / planned if planned else None,
-        "accuracy_over_submitted": correct / len(samples) if samples and scored == len(samples) else None,
+        "accuracy_over_submitted": (correct / len(samples) if scored and not any(
+            row["outcome"] in ("evaluation_error", "pending") for row in samples) else None),
         "sample_coverage": len(samples) / planned if planned else None,
         "observed_samples_per_second": sample_times["count"] / sample_times["sum"] if sample_times["sum"] else None,
         "extraction_status": dict(Counter(row.get("extraction_status", "unknown") for row in samples)),
@@ -162,7 +191,7 @@ def benchmark_metrics(records, planned):
     score = "f1" if dataset == "masbench-reasoning" else "correct"
     result[key] = mean(score)
     result["primary_metric"] = key
-    complete = n == planned and all(row.get("submitted", True) for row in records)
+    complete = n == planned and all(row.get("method_status", "submitted") == "submitted" for row in records)
     result["complete_score"] = result[key] if complete else None
     if not ready:
         return result
@@ -210,9 +239,44 @@ def benchmark_metrics(records, planned):
             result[phase] = dict(mean=fmean(scores), pooled=sum(v["correct_votes"] for v in votes) /
                                  sum(v["required"] for v in votes), valid=fmean(v["valid_fraction"] for v in votes),
                                  sem=stdev(scores) / math.sqrt(n) if n > 1 else None,
-                                 strict_majority=fmean(v["strict_majority"] for v in votes))
+                                 strict_majority=fmean(v["strict_majority"] for v in votes),
+                                 timeouts=sum(v["timeouts"] for v in votes),
+                                 invocation_errors=sum(v["invocation_errors"] for v in votes),
+                                 ties=sum(v["tie"] for v in votes))
         result["improvement"] = result["post"]["mean"] - result["pre"]["mean"]
     return result
+
+
+def compare_profiles(first, second):
+    """Compare Full pre-votes with Hidden post-votes for common, measured scenarios only."""
+    profiles = {row["dataset"]: row for row in (first, second)}
+    if (profiles.keys() != {"hiddenbench-hidden", "hiddenbench-full"}
+            or not first.get("release_hash") or first["release_hash"] != second.get("release_hash")):
+        raise ValueError("Expected opposite HiddenBench profiles from the same release")
+
+    def observations(profile, phase):
+        values = {}
+        for row in profiles[profile]["grades"]:
+            key = row["item"]["task_id"]
+            if type(key) not in (str, int) or key in values:
+                raise ValueError("Duplicate or invalid scenario ID")
+            phase_result = row["grade"].get("vote_outcomes", {}).get(phase, {})
+            value = phase_result.get("fraction")
+            if value is not None and (type(value) not in (float, int) or not 0 <= value <= 1):
+                raise ValueError("Invalid vote fraction")
+            values[key] = value if row["submitted"] else None
+        return values
+
+    hidden = observations("hiddenbench-hidden", "post")
+    full = observations("hiddenbench-full", "pre")
+    pairs = []
+    for key, post in hidden.items():
+        if key in full:
+            pre = full[key]
+            gap = pre - post if post is not None and pre is not None else None
+            pairs.append({"task_id": key, "hidden_post": post, "full_pre": pre, "difference": gap})
+    measured = [pair["difference"] for pair in pairs if pair["difference"] is not None]
+    return {"pairs": pairs, "measured_pairs": len(measured), "mean_difference": fmean(measured) if measured else None}
 
 
 def chrome_trace(spans, **metadata):

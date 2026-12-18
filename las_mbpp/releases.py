@@ -149,7 +149,9 @@ def fetch(dataset, directory):
                 subprocess.run(["git", "init", "-q", tmp], check=True)
                 subprocess.run(["git", "-C", tmp, "fetch", "--depth=1", "https://github.com/BUPT-GAMMA/MASBench.git",
                                 MAS], check=True, timeout=300)
-                subprocess.run(["git", "-C", tmp, "checkout", "FETCH_HEAD", "--", source], check=True)
+                subprocess.run(["git", "-C", tmp, "checkout", "FETCH_HEAD", "--",
+                                f":(glob){source}/*/*/task_plans",
+                                f":(glob){source}/*/*/Member*_final_schedule.json"], check=True)
                 (Path(tmp) / source).rename(directory / "calendars")
         return
     if dataset == "travelplanner-sole" and os.getenv("TRAVELPLANNER_DATABASE"):

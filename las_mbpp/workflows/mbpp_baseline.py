@@ -176,7 +176,7 @@ def evaluate_code(
     *, source_call_id: str | None = None, stage: str | None = None,
 ) -> Dict[str, Any]:
     if "dataset" in task:
-        return stage_check(task, raw_completion)
+        return stage_check(task, raw_completion, stage)
     expected_name = task.get("function_name")
     code = strip_to_code(raw_completion, expected_name=expected_name)
     tests = task.get("evaluation_tests", task.get("tests", [])) or []
@@ -736,7 +736,7 @@ def run_pipeline_for_task(
     )
 
     testing_eval = evaluate_test_node(task, verified_code, timeout_sec=eval_timeout_sec,
-                                      source_call_id=verification_res.get("_trace_call_id"))
+                                      source_call_id=verification_res.get("_trace_call_id"), stage="testing")
     testing_output = _safe_json_dumps(
         {
             "exec_status": testing_eval.get("exec_status", ""),
@@ -898,13 +898,13 @@ def main() -> None:
         splits = list(DEFAULT_SPLITS)
     if args.grade_only:
         selected = select_tasks(args, splits, load_mbpp_sanitized_tasks)
-        return RunArtifacts(args).replay([task for batch in selected for task in batch])
+        return RunArtifacts(args).replay([task for batch in selected for task in batch], args.compare_profile)
 
     api_key = args.anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY")
     base_url = args.anthropic_base_url or os.environ.get("ANTHROPIC_BASE_URL")
     secrets = [api_key, *url_secrets(base_url)]
     if args.llm_api == "local":
-        client = LocalChatClient(max_tokens=args.max_tokens, temperature=args.temperature)
+        client = LocalChatClient(max_tokens=args.max_tokens, temperature=args.temperature, baseline=True)
         binding = get_local_model(args.model, client.registry)
         binding.endpoint()
         secrets.append(binding.key())

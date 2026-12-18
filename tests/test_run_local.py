@@ -43,7 +43,8 @@ def local_endpoint(monkeypatch, replies):
             status = response["statuses"].pop(0) if response.get("statuses") else 200
             body = json.dumps({
                 "model": response.get("identity", request["model"]),
-                "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                "choices": [{"message": response.get("message", {"content": content}),
+                             "finish_reason": response.get("finish", "stop")}],
                 "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
             }).encode()
             self.send_response(status)
@@ -153,6 +154,8 @@ def test_baseline_config_resumes_after_interruption(monkeypatch, tmp_path, local
     assert next(run.glob("experiment.tasks.jsonl.tail-*.bak")).read_bytes() == b'{"partial":'
     report = json.loads((run / "experiment.json").read_text())
     assert report["status"] == "completed"
+    assert report["summary"]["uncommitted_work"]["task_attempts"] == 1
+    assert report["summary"]["uncommitted_work"]["logical_calls"] == 0
     assert report["summary"]["known_total_tokens"] == 100
     assert report["summary"]["logical_calls"] == report["summary"]["http_attempts"] == 20
     assert report["summary"]["accuracy"] == 1
@@ -434,9 +437,28 @@ def test_deferred_grade_timeout_and_signature(monkeypatch, tmp_path, local_endpo
     assert replay["metrics"]["complete_score"] == 1 and source.read_bytes() == original
     grade, = journal_rows(run / "experiment.grades.jsonl")
     assert grade["score"]["correct"] and len(local_endpoint) == 10
+    with monkeypatch.context() as m:
+        m.setattr(scoring, "grade", timeout)
+        with pytest.raises(RuntimeError, match="Unresolved evaluation"):
+            launch(m, *args, "--resume", run.name, "--grade_only")
+        failed = json.loads((run / "experiment.replay.json").read_text())
+        assert failed["metrics"]["complete_score"] is None
+        assert failed["grades"][0]["grade"]["evaluation_error"] == "grader_timeout"
+    modified = json.loads(original)
+    modified["task_id"] = "foreign"
+    source.write_text(json.dumps(modified) + "\n")
+    with pytest.raises(ValueError, match="prediction identity"):
+        launch(monkeypatch, *args, "--resume", run.name, "--grade_only")
+    modified = json.loads(original)
+    modified["summary"]["final_code"] = "A"
+    source.write_text(json.dumps(modified) + "\n")
+    with pytest.raises(ValueError, match="attempt history"):
+        launch(monkeypatch, *args, "--resume", run.name, "--grade_only")
     source.write_bytes(b"")
     launch(monkeypatch, *args, "--resume", run.name, "--grade_only")
     partial = json.loads((run / "experiment.replay.json").read_text())
+    saved = [json.loads(path.read_text()) for path in run.glob("experiment.replay.*.json")]
+    assert len(saved) == 2 and replay in saved and failed in saved
     assert partial["submitted"] == 0 and partial["graded"] == 1
     assert partial["metrics"]["answer_key_accuracy"] == 0 and partial["metrics"]["complete_score"] is None
     source.write_bytes(original)
@@ -468,3 +490,106 @@ def test_private_test_failure_does_not_return_hidden_assertions():
     grade = mbpp_baseline.evaluate_code(task, "def increment(x): return 0", timeout_sec=10)
     assert not grade["passed_all"] and grade["feedback_text"] == "Private checks failed."
     assert "13791" not in json.dumps(grade)
+
+
+def test_baseline_and_routed_channels_and_options(local_endpoint, replies):
+    from las_mbpp.local_models import LocalModel
+
+    url = os.environ["GPT_OSS_20B_BASE_URL"]
+    registry = {key: LocalModel(None, key, base_url=url) for key in ("org/qwen", "o1-mini")}
+    replies["message"] = {"content": "", "reasoning": "B"}
+    for baseline in (False, True):
+        client = LocalChatClient(max_tokens=77, temperature=0.2, registry=registry, baseline=baseline)
+        result = client.call(model="org/qwen", system_prompt="", user_prompt="question")
+        assert result["ok"] is not baseline and result["output_text"] == ("" if baseline else "B")
+        assert ("enable_thinking" in local_endpoint[-1][2]) is not baseline
+        client.call(model="o1-mini", system_prompt="", user_prompt="question")
+        request = local_endpoint[-1][2]
+        assert ("temperature" in request) is baseline
+        assert request["max_tokens" if baseline else "max_completion_tokens"] == 77
+        vote = client.call(model="org/qwen", system_prompt="", user_prompt="question", ballot="prior")
+        assert not vote["output_text"] and vote["ok"]
+        assert local_endpoint[-1][2]["messages"][-2] == {"role": "assistant", "content": "prior"}
+    replies["finish"] = ["bad"]
+    result = client.call(model="org/qwen", system_prompt="", user_prompt="question")
+    assert result["failure_category"] == "malformed_response" and result["finish_reason"] is None
+
+
+@pytest.mark.parametrize(("phase", "mode", "correct"), [
+    ("pre", "strict", True), ("post", "strict", False), ("post", "measure", True),
+])
+def test_vote_error_is_separate_from_worker_failure(monkeypatch, tmp_path, local_endpoint, replies, phase, mode, correct):
+    from las_mbpp.benchmarks import task_row
+    from las_mbpp.workflows import submission
+
+    task = task_row("case", "Choose A or B.", "A", dataset="hiddenbench-hidden", split="test",
+                    agents=list("ABC"), facts=["secretZ1", "secretZ2", "secretZ3"], options="AB", vote_mode=mode)
+    monkeypatch.setattr(submission, "load_tasks", lambda *a, **k: [task])
+    replies.update(content=lambda req: "A", statuses=[200] * (13 if phase == "post" else 0) + [400])
+    launch(monkeypatch, "configs/mbpp_local_baseline.yaml", "--dataset", task["dataset"], "--output_dir", tmp_path,
+           "--format_retries", 1, "--vote_mode", mode)
+    run, = (tmp_path / task["dataset"]).iterdir()
+    record, = journal_rows(run / "experiment.tasks.jsonl")
+    assert len(local_endpoint) == 16
+    assert record["grade"]["correct"] is correct
+    assert record["grade"]["vote_outcomes"][phase]["invalid"] == 1
+    assert record["grade"]["coordinator_correct"]
+    assert record["output_attempts"][0]["output_format_error"] is None
+    assert record["output_attempts"][0]["vote_errors"] == 1
+
+
+def test_replay_compares_hidden_profiles_without_inference(monkeypatch, tmp_path, local_endpoint, replies):
+    from las_mbpp.benchmarks import task_row
+    from las_mbpp.workflows import submission
+
+    def fixture(dataset, *a, **kwargs):
+        return [task_row("case", "Choose.", "A", dataset=dataset, split="test", release_hash="pinned",
+                         agents=list("ABC"), facts=["first-canary", "second-canary", "third-canary"],
+                         options="AB", vote_mode=kwargs["vote_mode"])]
+
+    monkeypatch.setattr(submission, "load_tasks", fixture)
+    other = []
+    for dataset, answer in (("hiddenbench-hidden", "B"), ("hiddenbench-full", "A")):
+        replies["content"] = lambda req, label=answer: label
+        args = ("configs/mbpp_local_baseline.yaml", "--output_dir", tmp_path, "--dataset", dataset, "--vote_mode", "measure")
+        launch(monkeypatch, *args)
+        run, = (tmp_path / dataset).iterdir()
+        count = len(local_endpoint)
+        launch(monkeypatch, *args, "--resume", run.name, "--grade_only", *other)
+        assert len(local_endpoint) == count
+        other = ["--compare_profile", run / "experiment.replay.json"]
+    result = json.loads(other[1].read_text())
+    assert result["comparison"]["mean_difference"] == result["comparison"]["measured_pairs"] == 1
+
+
+@pytest.mark.parametrize(("method", "denominator"), [("prm800k", 2), ("math-verify", 1)])
+def test_replay_math_population(monkeypatch, tmp_path, local_endpoint, replies, method, denominator):
+    from las_mbpp import scoring
+    from las_mbpp.benchmarks import task_row
+    from las_mbpp.workflows import submission
+
+    tasks = [task_row(i, "Compute one plus one.", "2", dataset="math500", split="test",
+                      checker="pinned" if method == "prm800k" else None) for i in (1, 2)]
+    monkeypatch.setattr(submission, "load_tasks", lambda *a, **k: tasks)
+    monkeypatch.setattr(submission, "subprocess_grade", lambda *a: True)
+    monkeypatch.setattr(scoring, "subprocess_grade", lambda kind, checker, gold, answer: gold == answer)
+    replies["content"] = lambda req: "2"
+    args = ("configs/mbpp_local_baseline.yaml", "--dataset", "math500", "--math_grader", method,
+            "--output_dir", tmp_path, "--limit_per_split", 2)
+    launch(monkeypatch, *args)
+    run, = (tmp_path / "math500").iterdir()
+    journal = run / "experiment.tasks.jsonl"
+    first = journal.read_bytes().splitlines(keepends=True)[0]
+    journal.write_bytes(first)
+    count = len(local_endpoint)
+    launch(monkeypatch, *args, "--resume", run.name, "--grade_only")
+    replay = json.loads((run / "experiment.replay.json").read_text())
+    assert replay["graded"] == denominator and replay["metrics"]["complete_score"] is None
+    assert replay["metrics"][replay["metrics"]["primary_metric"]] == 1 / denominator
+    assert journal.read_bytes() == first and len(local_endpoint) == count
+    path = run / "run_config.json"
+    saved = json.loads(path.read_text())
+    saved["settings"]["math_grader"] = "other"
+    path.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="math grader"):
+        launch(monkeypatch, *args, "--resume", run.name, "--grade_only")

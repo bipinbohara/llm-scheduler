@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import math
@@ -133,7 +134,12 @@ def positive_int(value: str) -> int:
     return number
 
 
-def generation_options(name, served, temperature, limit):
+def generation_options(name, served, temperature, limit, *, baseline=False):
+    if baseline:
+        options = {"temperature": temperature, "max_tokens": limit}
+        if served.lower().startswith("qwen"):
+            options["enable_thinking"] = False
+        return options
     if served.startswith(("gpt-5", "o1", "o3", "o4")):
         return {"max_completion_tokens": limit}
     options = {"temperature": temperature, "max_tokens": limit}
@@ -192,12 +198,13 @@ def reported_usage(counts):
 
 
 class LocalChatClient:
-    def __init__(self, *, max_tokens: int, temperature: float, registry=None) -> None:
+    def __init__(self, *, max_tokens: int, temperature: float, registry=None, baseline=False) -> None:
         try:
             import httpx
         except ImportError as exc:
             raise RuntimeError('Local inference requires pip install -e ".[local]"') from exc
         self.httpx = httpx
+        self.baseline = baseline
         self.registry = bindings() if registry is None else registry
         self.max_tokens = positive_int(max_tokens)
         if not math.isfinite(temperature) or temperature < 0:
@@ -211,6 +218,16 @@ class LocalChatClient:
     def call(self, *, system_prompt: str, user_prompt: str, model: str, ballot=None, response_format=None) -> dict:
         spec = get_local_model(model, self.registry)
         url = f"{spec.endpoint()}/chat/completions"
+        # The transport and the policy parser must agree on the origin before sending credentials.
+        expected = urlsplit(url)
+        try:
+            actual = self.httpx.URL(url)
+        except self.httpx.InvalidURL:
+            raise BindingError("Malformed worker URL") from None
+        default = 443 if expected.scheme == "https" else 80
+        if (actual.scheme != expected.scheme or actual.host != expected.hostname
+                or (actual.port or default) != (expected.port or default)):
+            raise BindingError("Worker origin differs after HTTP normalization")
         key = spec.key()
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
@@ -218,10 +235,13 @@ class LocalChatClient:
             if ballot:
                 messages.append({"role": "assistant", "content": ballot})
             messages.append({"role": "user", "content": "Cast your own vote."})
-        options = generation_options(model, spec.served, 1 if ballot is not None else self.temperature, self.max_tokens)
+        options = generation_options(model, spec.served, 1 if ballot is not None else self.temperature,
+                                     self.max_tokens, baseline=self.baseline)
         if response_format is not None:
             options["response_format"] = response_format
         request = {"model": spec.served, "messages": messages, **options}
+        event("worker_request", served_model=spec.served, parameters=options, message_count=len(messages),
+              messages_sha256=hashlib.sha256(json.dumps(messages, sort_keys=True, ensure_ascii=False).encode()).hexdigest())
         start = time.perf_counter()
         text, channel, finish, category = "", None, None, None
         payload, waits, usage = {}, [], {}
@@ -242,12 +262,16 @@ class LocalChatClient:
                                            served_model=spec.served, provider_usage=usage, retry_waits=waits)
                     choice = payload["choices"][0]
                     finish = choice.get("finish_reason")
-                    text, channel = reply_text(choice["message"], ballot is not None)
+                    if finish is not None and not isinstance(finish, str):
+                        finish = None
+                        raise ValueError("Invalid finish reason")
+                    text, channel = reply_text(choice["message"], self.baseline or ballot is not None)
                     if finish == "content_filter":
                         category = "content_filter"
                         text = ""
                     elif not text and ballot is None:
-                        category = "empty_response"
+                        _, channel = reply_text(choice["message"])
+                        category = "reasoning_only" if channel in ("reasoning", "reasoning_content") else "empty_response"
                     else:
                         category = None
                     break
@@ -288,7 +312,7 @@ class LocalChatClient:
         }
 
     def probe(self, model):
-        probe = LocalChatClient(max_tokens=512, temperature=0, registry=self.registry)
+        probe = LocalChatClient(max_tokens=512, temperature=0, registry=self.registry, baseline=self.baseline)
         probe.timeout, probe.attempts = 30, 1
         result = probe.call(system_prompt="", user_prompt="Reply with the word OK.", model=model)
         if not result["ok"] or result["finish_reason"] == "length" or result["channel"] != "content":

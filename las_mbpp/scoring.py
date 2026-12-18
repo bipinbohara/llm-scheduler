@@ -58,7 +58,8 @@ def ballot(text, options):
 def tally(roster, votes, gold=None):
     counts = Counter(v["agent"] for v in votes)
     singles = [v for v in votes if v["agent"] in roster and counts[v["agent"]] == 1]
-    parsed = [v["label"] for v in singles if v["label"] is not None]
+    parsed = [v["label"] for v in singles if v["label"] is not None and not v.get("error")
+              and not v.get("timed_out")]
     duplicates = sorted(k for k, count in counts.items() if count > 1)
     outsiders = sorted(counts.keys() - set(roster))
     n = len(roster)
@@ -67,7 +68,8 @@ def tally(roster, votes, gold=None):
     complete = len(parsed) == n and not duplicates and not outsiders
     result = dict(required=n, missing=n - len(singles), invalid=len(singles) - len(parsed),
                   duplicates=duplicates, unexpected=outsiders, complete=complete, valid_fraction=len(parsed) / n,
-                  timeouts=sum(v.get("timed_out", False) for v in votes))
+                  timeouts=sum(v.get("timed_out", False) for v in votes),
+                  invocation_errors=sum(bool(v.get("error")) for v in votes))
     if gold is not None:
         hits = parsed.count(gold)
         result.update(correct_votes=hits, fraction=hits / n, strict_majority=complete and hits * 2 > n,
@@ -117,19 +119,35 @@ def inspect_code(text, name):
     return code, error
 
 
+def worker_answer(text, *, code=False):
+    """Extract an intermediate graph message. Never apply these fallbacks to votes or direct grades."""
+    closed = re.findall(r"<answer>\s*(.*?)\s*</answer\s*>?", text, re.I | re.S)
+    if closed:
+        return re.sub(r"</?answer\s*>?", "", closed[-1], flags=re.I).strip()
+    opened = re.findall(r"<answer>\s*(.*)\Z" if code else r"<answer>\s*([^\n<]+)", text, re.I | re.S)
+    if opened:
+        return opened[-1].strip()
+    if code:
+        return text.strip()
+    labels = re.findall(r"(?:final\s+answer|answer)\s*[:：]\s*(.+)", text, re.I)
+    if labels:
+        return labels[-1].strip().strip('"').strip("'")
+    lines = text.strip().splitlines()
+    if lines:
+        candidate = re.sub(r"^[-*]\s*", "", lines[-1].strip()).strip()
+        if 0 < len(candidate.split()) <= 20:
+            return candidate.strip('"').strip("'")
+    return text.strip()
+
+
 def public_check(task, text):
     """Only public grammar and entry point checks may affect the graph or regeneration."""
     dataset = task["dataset"]
     if "evalplus" in task:
-        closed = re.findall(r"<answer>(.*?)</answer>", text, re.I | re.S)
-        if closed:
-            text = re.sub(r"</?answer>", "", closed[-1], flags=re.I)
-        else:
-            text = re.split(r"<answer>", text, flags=re.I)[-1]
         return inspect_code(text, task["function_name"])
     text = text.strip()
     if dataset.startswith("hiddenbench"):
-        valid = text in task["options"]
+        valid = len(text) == 1 and text in task["options"]
     elif dataset in ("mmlu", "medxpertqa-text"):
         valid = choice(text, task["options"]) is not None
     elif dataset == "gsm8k":
@@ -149,7 +167,13 @@ def public_check(task, text):
     return text, None if valid else f"invalid_{dataset}_format"
 
 
-def stage_check(task, text):
+def stage_check(task, text, stage=None):
+    if "evalplus" in task and stage != "testing":
+        text = worker_answer(text, code=True)
+    elif stage == "debate" and task["dataset"] not in ("natural-plan-meeting", "travelplanner-sole"):
+        # Preserve a valid signed number. The generic bullet fallback would drop its minus sign.
+        if task["dataset"] not in ("gsm8k", "math500") or number(text) is None:
+            text = worker_answer(text)
     artifact, reason = public_check(task, text)
     return dict(code=artifact, pass_count=int(reason is None), total_count=1, passed_all=reason is None,
                 exec_status="Public format check", exec_error=reason, failures=[],
@@ -181,6 +205,8 @@ def grade_prediction(task, text, votes=None):
         return grade(task, text, votes)
     except (TimeoutError, subprocess.TimeoutExpired):
         return dict(valid_answer=None, correct=None, evaluation_error="grader_timeout")
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        return dict(valid_answer=None, correct=None, evaluation_error="grader_failure", error_type=type(exc).__name__)
 
 
 @observe("evaluation.final_scoring", "grading")
@@ -207,7 +233,8 @@ def grade(task, text, votes=None):
             valid, correct = details["post"]["complete"], details["post"]["strict_majority"]
         else:
             correct = decision
-        return dict(valid_answer=valid, correct=correct, coordinator_correct=decision, vote_outcomes=details)
+        return dict(valid_answer=valid, correct=correct, coordinator_correct=decision,
+                    coordinator_valid_answer=reason is None, vote_outcomes=details)
     if dataset == "masbench-reasoning":
         actual, expected = tokens(text), tokens(private)
         hits = sum((Counter(actual) & Counter(expected)).values())

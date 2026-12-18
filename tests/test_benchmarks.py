@@ -231,3 +231,60 @@ def test_prepare_continues_once_per_release_and_rejects_unmarked_data(monkeypatc
     with pytest.raises(ValueError, match="Unexpected"):
         release("mmlu")
     assert path.read_bytes() == b"foreign" and not (path.parent / ".prepared").exists()
+
+
+def test_worker_extraction_does_not_relax_direct_grades():
+    from las_mbpp.scoring import stage_check, worker_answer
+
+    marked = "<answer>A</answer>\n<answer><answer>B</answer>\nAnswer: A"
+    task = dict(dataset="mmlu", options="AB", private={"label": "B"})
+    assert stage_check(task, marked, "debate")["code"] == "B"
+    assert not grade(task, "<answer>B</answer>")["valid_answer"]
+    assert not grade(task, "Answer: B\nAnswer: B")["valid_answer"]
+    assert worker_answer("draft\n<answer>B\nmore") == "B"
+    assert worker_answer("draft\n- 'B'") == "B"
+    assert worker_answer("Answer: A\nFinal answer: B") == "B"
+    assert worker_answer("<answer>def f():\n    return 3", code=True) == "def f():\n    return 3"
+    assert stage_check(dict(dataset="gsm8k"), "-13", "debate")["code"] == "-13"
+    assert not stage_check(dict(dataset="gsm8k"), "draft\n13", "error_correction")["passed_all"]
+
+
+def test_hidden_profile_comparison_joins_only_shared_measured_ids():
+    from las_mbpp.experiment_report import compare_profiles
+
+    def report(profile, phase, rows):
+        grades = [dict(item={"task_id": task_id}, submitted=True,
+                       grade={"vote_outcomes": {phase: {"fraction": fraction}}})
+                  for task_id, fraction in rows]
+        return dict(dataset=profile, release_hash="fixed", grades=grades)
+
+    hidden = report("hiddenbench-hidden", "post", [(1, .5), (2, .5), (3, 0)])
+    full = report("hiddenbench-full", "pre", [(2, None), (1, .75), (4, 1)])
+    result = compare_profiles(full, hidden)
+    assert result["mean_difference"] == .25 and result["measured_pairs"] == 1
+    assert [r["difference"] for r in result["pairs"]] == [.25, None]
+    with pytest.raises(ValueError):
+        compare_profiles(full, dict(hidden, release_hash="changed"))
+    full["grades"].append(full["grades"][0])
+    with pytest.raises(ValueError):
+        compare_profiles(hidden, full)
+
+
+def test_grader_crash_is_not_a_wrong_answer(monkeypatch):
+    def unavailable(*args):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(scoring, "subprocess_grade", unavailable)
+    score = scoring.grade_prediction(dict(dataset="math500", private="1"), "1")
+    assert score["correct"] is None and score["evaluation_error"] == "grader_failure"
+
+
+def test_isolated_grades_require_exact_typed_outputs(monkeypatch):
+    monkeypatch.setattr(evaluation, "probe_grader", lambda *args: "fixture")
+    suite = dict(total=1, status="pass", passed=1)
+    task = dict(evalplus="humaneval", private=dict(base_input=[[1]], plus_input=[[2]]))
+    for bad in (dict(suite, total=True), dict(suite, status="unknown"), dict(suite, passed=0),
+                dict(suite, unexpected="private")):
+        monkeypatch.setattr(evaluation, "_invoke", lambda *args, row=bad: dict(base=suite, plus=row))
+        with pytest.raises(RuntimeError, match="Inconsistent"):
+            evaluation.grade_plus(task, "")
