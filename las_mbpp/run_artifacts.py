@@ -18,19 +18,25 @@ from functools import cached_property
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event, Lock, RLock, Thread
-from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, parse_qsl, unquote, urlsplit, urlunsplit
 
 import fcntl
 import pandas as pd
 
 from las_mbpp import journals
-from las_mbpp.experiment_report import call_metrics, chrome_trace, excel_cell, summarize, workbook
-from las_mbpp.local_models import LOCAL_MODELS, positive_int
+from las_mbpp.experiment_report import (
+    benchmark_metrics, call_metrics, chrome_trace, excel_cell, summarize, uncommitted_work, workbook,
+)
+from las_mbpp.local_models import LOCAL_MODELS, BindingError, positive_int
 from las_mbpp.telemetry import CALL, CURRENT, NODE, PARENT, TaskTrace, finish_http_attempts, span
 
 
 def add_run_arguments(parser) -> None:
     parser.add_argument("--resume", metavar="RUN_ID", help="Resume an existing run under this dataset's output directory.")
+    parser.add_argument("--grade_only", action="store_true",
+                        help="With --resume, regrade saved benchmark predictions without inference or journal repair.")
+    parser.add_argument("--compare_profile", type=Path,
+                        help="During HiddenBench replay, compare to the other profile’s replay JSON by scenario ID.")
     parser.add_argument("--excel", "--export_excel", dest="excel", action="store_true", help="Export the analysis workbook.")
     parser.add_argument("--result_file", type=Path, help="Explicit consolidated JSON path. Companion files share its stem.")
     parser.add_argument("--export_every", type=positive_int, default=1, help="Write full snapshots every N committed tasks.")
@@ -79,6 +85,8 @@ def identity(task: dict) -> dict:
             "setup_code", "reference_code", "evalplus_version", "release_hash", "atol",
         )
     }
+    if "dataset" in task:
+        metadata = task
     return {
         "split": task["split"],
         "task_id": task["task_id"],
@@ -110,6 +118,7 @@ def write_json(path: Path, data) -> None:
 
 
 CALL_PHASES = {
+    "vote_pre": "voting", "vote_post": "voting",
     "debate_initial": "worker", "debate_final": "collaboration", "consensus": "aggregation",
     "reflection": "extra_processing", "verification": "extra_processing",
     "error_correction": "extra_processing", "router_decision": "routing",
@@ -123,16 +132,17 @@ class TracedClient:
         self.calls: list[dict] = []
         self.lock = Lock()
 
-    def call(self, *, system_prompt: str, user_prompt: str, model: str) -> dict:
+    def call(self, *, system_prompt: str, user_prompt: str, model: str, **options) -> dict:
         trace = CURRENT.get()
         stage, agent = NODE.get()
         clock = time.perf_counter()
-        request = {"model": model, "system_prompt": system_prompt, "user_prompt": user_prompt}
+        request = {"model": model, "system_prompt": system_prompt, "user_prompt": user_prompt, **options}
         with self.lock:
             call_id = f"{self.component}-{len(self.calls) + 1}"
             if trace:
                 call_id = f"{trace.fields['task_attempt']}/{call_id}"
             call = {
+                "output_attempt": getattr(trace, "output_attempt", 1),
                 "call_id": call_id, "component": self.component, "started_utc": now(),
                 "request": request, "stage_name": stage, "agent_name": agent,
                 "backend": self.client.__class__.__name__,
@@ -153,6 +163,8 @@ class TracedClient:
             endpoint = next((settings.get(prefix + name + "_base_url") for name in ("local", "anthropic", "ark")
                              if settings.get(prefix + name + "_base_url")
                              and name in call["backend"].lower()), None)
+            if binding := settings.get(prefix + "binding"):
+                call.update(served_model=binding["served_model"], tier=binding["tier"], timeout=binding["timeout"])
             call["endpoint_sha256"] = hashlib.sha256(endpoint.encode()).hexdigest() if endpoint else None
             call["backend"] = settings.get(prefix + "llm_api", call["backend"])
         with span("llm.generate", "llm_call", call_id=call["call_id"], model=model) as attributes:
@@ -164,7 +176,10 @@ class TracedClient:
             if trace:
                 trace.event("llm_call_started", call=call, call_id=call["call_id"])
             try:
-                response = self.client.call(system_prompt=system_prompt, user_prompt=user_prompt, model=model)
+                response = self.client.call(**request)
+            except BindingError as exc:
+                call.update(error=str(exc), ok=False, failure_category="model_binding", **exc.observation)
+                raise
             except BaseException as exc:
                 call.update(error=f"{type(exc).__name__}: {exc}", ok=False,
                             failure_category="interrupted" if isinstance(exc, KeyboardInterrupt) else "client_exception")
@@ -176,6 +191,9 @@ class TracedClient:
                     provider_usage=usage, ok=response.get("ok"), error=response.get("error"),
                     finish_reason=response.get("finish_reason"), http_status=response.get("http_status"),
                     reported_model=response.get("reported_model"), response_id=response.get("response_id"),
+                    parameter=response.get("parameters", call["parameter"]),
+                    message_count=response.get("message_count", call["message_count"]),
+                    retry_waits=response.get("retry_waits", []), channel=response.get("channel"),
                     api_fee=response.get("api_fee"), ttft_seconds=None,
                     reasoning_only=response.get("reasoning_only"), failure_category=response.get("failure_category"),
                 )
@@ -244,10 +262,10 @@ def execution_info(rows: list[dict], calls: list[dict]) -> dict:
     final_node = producer.get("stage_name")
     if final_node == "final_output_unit":
         source = (producer["route_source_stage"], producer["route_source_agent"])
-        producer = next((row for row in rows if (row["stage_name"], row["agent_name"]) == source), {})
+        producer = next((row for row in reversed(rows) if (row["stage_name"], row["agent_name"]) == source), {})
         if producer.get("stage_name") == "consensus":
             chosen = producer.get("selected_agent")
-            producer = next((row for row in rows if row["stage_name"] == "debate_final"
+            producer = next((row for row in reversed(rows) if row["stage_name"] == "debate_final"
                              and row["agent_name"] == f"debate_agent_{chosen}"), producer)
     return {
         "collaboration_mode": "debate", "observed_rounds": len(rounds),
@@ -258,9 +276,25 @@ def execution_info(rows: list[dict], calls: list[dict]) -> dict:
     }
 
 
+def grade_outcome(score):
+    if score.get("execution_error"):
+        return "execution_error"
+    if score.get("evaluation_error"):
+        return "evaluation_error"
+    if score["correct"] is None:
+        return "pending"
+    if type(score["correct"]) is not bool or type(score["valid_answer"]) is not bool or (
+            score["correct"] and not score["valid_answer"]):
+        raise ValueError("Inconsistent grade")
+    if not score["valid_answer"]:
+        return "invalid"
+    return "correct" if score["correct"] else "incorrect"
+
+
 class RunArtifacts:
     def __init__(self, args, secrets=()) -> None:
         self.redact = redactor(secrets)
+        self.evidence_filters = {}
         self.dataset = args.dataset
         self.settings: dict = {}
         self.items: list[dict] = []
@@ -284,6 +318,8 @@ class RunArtifacts:
         self.dataset_release_hashes = []
         self.initial_rng = random.getstate()
         self.resume_history = []
+        self.uncommitted = None
+        self.console_enabled = True
         if args.resume and args.overwrite:
             raise ValueError("--resume and --overwrite cannot be combined.")
         if not math.isfinite(self.period) or self.period < 0:
@@ -301,7 +337,11 @@ class RunArtifacts:
         result = args.result_file.resolve() if args.result_file else None
         if result and result.suffix != ".json":
             raise ValueError("--result_file must end in .json.")
-        self.path = result.parent if result else Path(args.output_dir).resolve() / args.dataset / self.run_id
+        root = Path(args.output_dir).resolve()
+        labeled = root if root.name == args.dataset else root / args.dataset
+        if self.resume and (root / args.dataset / self.run_id / "run_config.json").exists():
+            labeled = root / args.dataset
+        self.path = result.parent if result else labeled / self.run_id
         self.stem = result.stem if result else "experiment"
         if result and self.stem == "run_config":
             raise ValueError("--result_file cannot be named run_config.json.")
@@ -321,7 +361,9 @@ class RunArtifacts:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.experiment_lock = journals.open_writer_lock(self.file("lock"))
             fcntl.flock(self.experiment_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if not self.resume and (self.config_path.exists() or self.file("json").exists()):
+            if not self.resume and (self.config_path.exists() or self.file("json").exists()
+                                    or any(path.exists() and path.stat().st_size for path in self.journal_paths.values())
+                                    or self.file("grades.jsonl").exists()):
                 raise FileExistsError(f"Run output already exists at {self.path}. Use --resume or choose another directory.")
             if self.resume:
                 saved = json.loads(self.config_path.read_text())
@@ -354,13 +396,40 @@ class RunArtifacts:
             self.lock.close()
             raise
 
+    def validate_record(self, record, selected):
+        item = record["item"]
+        key = (item["split"], item["task_id"])
+        summary = record["summary"]
+        if (type(key[1]) not in (str, int) or key in self.records or selected.get(key) != item
+                or summary["run_id"] != self.run_id or summary["dataset"] != self.dataset
+                or summary["split"] != key[0] or type(summary["task_id"]) is not type(key[1])
+                or summary["task_id"] != key[1]):
+            raise ValueError("Duplicate or unexpected task in inference journal")
+        if "output_attempts" in record:
+            if (record["run_id"] != self.run_id or record["split"] != key[0]
+                    or type(record["task_id"]) is not type(key[1]) or record["task_id"] != key[1]):
+                raise ValueError("Inconsistent prediction identity")
+            attempts = record["output_attempts"]
+            if (not attempts or [a["index"] for a in attempts] != list(range(1, len(attempts) + 1))
+                    or attempts[-1]["prediction"] != summary["final_code"]
+                    or attempts[-1]["retry_scheduled"] or any(not a["retry_scheduled"] for a in attempts[:-1])):
+                raise ValueError("Inconsistent output attempt history")
+        return key
+
     def configure(self, settings, tasks):
         self.settings = settings
+        # Evidence is visible only to the assigned holder. Omit it from every journal and derived sink.
+        self.evidence_filters = {
+            (t["split"], t["task_id"]): redactor(line for fact in t["facts"] for line in fact.splitlines())
+            for t in tasks if "facts" in t
+        }
         self.dataset_release_hashes = sorted({task["release_hash"] for task in tasks if task.get("release_hash")})
         self.items = [identity(task) for task in tasks]
         self.indices = {(item["split"], item["task_id"]): index for index, item in enumerate(self.items)}
         journal = self.journal_paths["tasks"]
         checkpoint = self.file("checkpoint.json")
+        if (len(self.indices) != len(tasks) or any(type(t["task_id"]) not in (str, int) for t in tasks)):
+            raise ValueError("Duplicate or invalid selected item")
         if self.resume:
             saved = json.loads(self.config_path.read_text())
             if saved["settings"] != self.settings or saved["selected_items"] != self.items:
@@ -382,18 +451,21 @@ class RunArtifacts:
                 atomic_write(journal, lambda path: path.write_bytes(b"".join(journals.json_line(row) for row in records)))
             if saved.get("result_stem") and records and settings.get("checkpoint") and not self.router_snapshot:
                 raise ValueError("The saved LAS run is missing its router snapshot identity.")
+            attempts = set()
+            selected = {key: self.items[i] for key, i in self.indices.items()}
             for record in records:
-                item = record["item"]
-                key = (item["split"], item["task_id"])
-                if (key not in self.indices or item != self.items[self.indices[key]] or key in self.records
-                        or record["summary"]["run_id"] != self.run_id):
-                    raise ValueError(f"Unexpected or duplicate task in {journal}: {key}")
+                if record.get("task_attempt") in attempts:
+                    raise ValueError("Invalid task ID or reused attempt")
+                if record.get("task_attempt"):
+                    attempts.add(record["task_attempt"])
+                key = self.validate_record(record, selected)
                 with self.guard:
                     self.records[key] = record
                 if not self.record_path(key).exists():
                     write_json(self.record_path(key), record)
                 if not self.record_path(key).with_suffix(".csv").exists():
                     self.export_task(key, record)
+            self.recover_work()
             self.last_commit = records[-1].get("committed_at") if records else None
             rng = records[-1].get("rng_state", self.initial_rng) if records else self.initial_rng
             random.setstate((rng[0], tuple(rng[1]), rng[2]))
@@ -447,6 +519,8 @@ class RunArtifacts:
             else:
                 self.log(f"Finished {self.run_id} | output: {self.path}")
             if self.configured or not self.resume:
+                if exc_type and self.configured:
+                    self.recover_work()
                 self.refresh_progress()
                 self.refresh_snapshot()
                 self.log("Final metrics " + json.dumps({
@@ -466,12 +540,20 @@ class RunArtifacts:
             with self.file("log").open("a", encoding="utf-8") as log:
                 log.write(line + "\n")
             if level != "DEBUG":
-                print(line, flush=True)
+                if self.console_enabled:
+                    try:
+                        print(line, flush=True)
+                    except BrokenPipeError:
+                        self.console_enabled = False
                 with (self.path / "run.log").open("a", encoding="utf-8") as log:
                     log.write(line + "\n")
 
+    def redact_task(self, record):
+        hide = self.evidence_filters.get((record.get("split"), record.get("task_id")))
+        return self.redact(hide(record) if hide else record)
+
     def emit(self, record):
-        row = self.redact(record)
+        row = self.redact_task(record)
         with self.guard:
             journals.append(self.journal_paths["events"], row)
             if row["event"] in {"llm_call_started", "llm_call", "task_started", "task_saved",
@@ -482,7 +564,7 @@ class RunArtifacts:
         return row
 
     def emit_span(self, record):
-        row = self.redact({"schema_version": 1, **record})
+        row = self.redact_task({"schema_version": 1, **record})
         with self.guard:
             journals.append(self.journal_paths["spans"], row)
         return row
@@ -538,13 +620,13 @@ class RunArtifacts:
                     "active_stage_seconds": (clock - latest["start_monotonic_ns"]) / 1e9 if latest else None,
                 })
             last = next(reversed(self.records.values()), None)
-            current = active[0] if len(self.activity) == 1 else {}
+            current = active[0] if active else {}
             journals.append(self.journal_paths["heartbeat"], {
                 "schema_version": 1, "event": "run_heartbeat", "trigger": trigger, "timestamp": now(),
                 "run_id": self.run_id, "heartbeat_index": self.heartbeat_index, "phase": "evaluation",
                 "status": self.status, "elapsed_seconds": time.monotonic() - self.started,
                 "completed_tasks": len(self.records), "planned_tasks": len(self.items) if self.configured else None,
-                "failed_tasks": sum(not task["summary"]["final_is_correct"] for task in self.records.values()),
+                "failed_tasks": sum(task["summary"]["final_is_correct"] is False for task in self.records.values()),
                 "last_committed_task_id": last["item"]["task_id"] if last else None,
                 "last_commit_at": self.last_commit, "in_flight_count": len(self.activity), "active_tasks": active,
                 "active_task_id": current.get("task_id"), "task_attempt": current.get("task_attempt"),
@@ -554,7 +636,7 @@ class RunArtifacts:
 
     def record_path(self, key: tuple) -> Path:
         split, task_id = key
-        return self.path / split / f"task_{task_id}.json"
+        return self.path / split / f"task_{quote(str(task_id), safe='')}.json"
 
     def completed(self, task: dict) -> bool:
         return (task["split"], task["task_id"]) in self.records
@@ -564,23 +646,32 @@ class RunArtifacts:
 
     def save(self, task, rows, final, code, calls, elapsed, extra, trace) -> None:
         key = (task["split"], task["task_id"])
+        if key not in self.indices or key in self.records:
+            raise ValueError("Foreign or duplicate task commit")
         associate_calls(calls, rows)
+        attempts = extra.pop("output_attempts", [])
+        score = extra.pop("score", None)
         status = final["exec_status"]
-        if not code.strip() or status in {"Compilation failed.", "Pipeline execution error."} or status.startswith("Official EvalPlus base suite: invalid"):
+        if not code.strip() or status in {"Compilation failed.", "Pipeline execution error."}:
             outcome = "invalid"
-        elif final["passed_all"] and extra.get("evalplus_plus_correct", True):
+        elif final["passed_all"]:
             outcome = "correct"
         else:
             outcome = "incorrect"
-        timings = {span["name"]: span.get("inclusive_seconds") for span in trace.spans}
+        if score is not None:
+            outcome = grade_outcome(score)
+        timings = {}
+        for entry in trace.spans:
+            if entry.get("inclusive_seconds") is not None:
+                timings[entry["name"]] = timings.get(entry["name"], 0) + entry["inclusive_seconds"]
         final_call_id = rows[-1].get("workflow_call_id") if rows else None
         if rows and rows[-1].get("stage_name") == "final_output_unit":
             source = rows[-1]
-            selected = next((row for row in rows if row["stage_name"] == source["route_source_stage"]
+            selected = next((row for row in reversed(rows) if row["stage_name"] == source["route_source_stage"]
                              and row["agent_name"] == source["route_source_agent"]), {})
             if selected.get("stage_name") == "consensus":
                 agent = f"debate_agent_{selected['selected_agent']}"
-                selected = next((row for row in rows if row["stage_name"] == "debate_final"
+                selected = next((row for row in reversed(rows) if row["stage_name"] == "debate_final"
                                  and row["agent_name"] == agent), selected)
             final_call_id = selected.get("workflow_call_id")
         raw_response = next((call.get("response") for call in calls if call["call_id"] == final_call_id), None)
@@ -595,7 +686,7 @@ class RunArtifacts:
             "event_sink_seconds": trace.sink_seconds,
             "extraction_status": "missing" if not code.strip() else "invalid" if outcome == "invalid" else "extracted",
             "extraction_method": "python_code_block_or_source",
-            "grader_method": "evalplus" if "evalplus" in task else "native_python",
+            "grader_method": "native_python",
             "answer_reuse_count": sum(event["event"] == "reuse_validated_answer" for event in trace.events),
             "node_failures": sum(event["event"] == "node_execution" and event.get("status") != "ok" for event in trace.events),
             **call_metrics(calls),
@@ -608,22 +699,32 @@ class RunArtifacts:
             "task_wall_sec": elapsed, "logical_calls": len(calls),
             "known_attempts": sum(call.get("attempts") or 0 for call in calls),
             "calls_with_unknown_attempts": sum(call.get("attempts") is None for call in calls),
-            "input_tokens": sum((call.get("usage") or {}).get("input_tokens", 0) for call in calls),
-            "output_tokens": sum((call.get("usage") or {}).get("output_tokens", 0) for call in calls),
-            "total_tokens": sum((call.get("usage") or {}).get("total_tokens", 0) for call in calls),
             "task_csv": str(self.record_path(key).with_suffix(".csv")),
             **extra,
         }
-        record = self.redact({
+        for field in ("input_tokens", "output_tokens", "total_tokens"):
+            summary[field] = summary["measured_" + field]
+        if score is not None:
+            checked = attempts[-1]
+            format_valid = (None if checked["execution_error"] else score["valid_answer"] if task.get("vote_mode") == "strict"
+                            else not checked["output_format_error"])
+            summary.update(tests_passed=None, tests_total=None, format_valid=format_valid,
+                           vote_mode=task.get("vote_mode"), final_is_correct=score["correct"], valid_answer=score["valid_answer"],
+                           grader_method=self.settings.get("math_grader", task["dataset"]),
+                           extraction_method="public_contract", format_retries=len(attempts) - 1,
+                           extraction_status="unavailable" if format_valid is None else "extracted" if format_valid else "invalid")
+        record = self.redact_task({
+            **({"output_attempts": attempts} if score is not None else {}),
             **trace.fields, "schema_version": 1, "committed_at": now(), "rng_state": random.getstate(),
             "summary": summary, "task_description": task["description"], "raw_response": raw_response,
             "events": trace.events, "spans": trace.spans,
-            "grade": {
+            "grade": score if score is not None else {
                 "correct": outcome == "correct", "outcome": outcome, "method": summary["grader_method"],
                 "execution_status": status, "failure_stage": rows[-1]["stage_name"] if rows and outcome != "correct" else None,
                 **extra,
             },
-            "reference_answer": task.get("reference_code"), "final_evaluation": final,
+            "reference_answer": task.get("reference_code") if "evaluation_tests" not in task else None,
+            "final_evaluation": final,
             "stages": rows, "calls": calls,
             "execution": {
                 **execution_info(rows, calls), "selected_worker_model": self.settings.get("model"),
@@ -631,6 +732,8 @@ class RunArtifacts:
                 "called_models": sorted({call["request"]["model"] for call in calls}),
             },
         })
+        if score is not None:
+            record["execution"]["allocated_workers"] = len(task.get("agents", "ABC"))
         record["item"] = identity(task)
         record["summary"]["run_id"] = self.run_id
         with self.guard:
@@ -648,9 +751,141 @@ class RunArtifacts:
             f"wall={elapsed:.3f}s | {len(self.records)}/{len(self.items)} complete"
         )
 
+    def replay(self, tasks, compare_profile=None):
+        """Reconstruct a selected cohort without loading a model or modifying its inference journal."""
+        from las_mbpp.benchmarks import PLUS_NAMES, SELECTED_GRADES
+        from las_mbpp.releases import sha256
+        from las_mbpp.scoring import grade_prediction
+
+        if not self.resume or not tasks or any("dataset" not in t for t in tasks):
+            raise ValueError("--grade_only requires --resume with a benchmark selection")
+        source = self.journal_paths["tasks"]
+        with self.file("lock").open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            saved = json.loads(self.config_path.read_text())
+            selected = {(t["split"], t["task_id"]): identity(t) for t in tasks}
+            if (saved["run_id"] != self.run_id or saved["result_stem"] != self.stem
+                    or saved["settings"]["dataset"] != self.dataset
+                    or saved["selected_items"] != list(selected.values()) or len(selected) != len(tasks)):
+                raise ValueError("Replay selection differs from the original run")
+            method = self.dataset
+            if self.dataset == "math500":
+                method = "prm800k" if tasks[0].get("checker") else "math-verify"
+                if saved["settings"].get("math_grader") != method:
+                    raise ValueError("Replay math grader does not match the selected assets")
+            digest = sha256(source)
+            records, tail = journals.recover(source)
+            if tail:
+                raise ValueError("Incomplete journal tail. Resume the run to repair it before replay.")
+            for record in records:
+                key = self.validate_record(record, selected)
+                self.records[key] = record
+            results = []
+            # Standalone code grades follow submission order. PRM and planning follow the selection.
+            cohort = tasks
+            if self.dataset in PLUS_NAMES:
+                by_id = {(t["split"], t["task_id"]): t for t in tasks}
+                cohort = [by_id[key] for key in self.records]
+            selected_grades = self.dataset in SELECTED_GRADES and method != "math-verify"
+            for task in cohort:
+                key = (task["split"], task["task_id"])
+                row = self.records.get(key)
+                if not row and not selected_grades:
+                    continue
+                attempts = row["output_attempts"] if row else []
+                prediction = row["summary"]["final_code"] if row else None
+                votes = attempts[-1]["votes"] if attempts else {"pre": [], "post": []}
+                error = row["grade"].get("execution_error") if row else None
+                if error and self.dataset in ("natural-plan-meeting", "medxpertqa-text", "travelplanner-sole"):
+                    prediction = ""
+                if error and not selected_grades:
+                    score = row["grade"]
+                else:
+                    score = grade_prediction(task, prediction, votes)
+                results.append({"item": selected[key], "submitted": bool(row), "grade": score,
+                                "method_status": error or ("submitted" if row else "missing"),
+                                "summary": {"dataset": self.dataset, "format_retries": max(0, len(attempts) - 1),
+                                            "vote_mode": task.get("vote_mode"),
+                                            "grader_method": method}})
+            metrics = benchmark_metrics(results, len(tasks)) if results else None
+            if sha256(source) != digest:
+                raise ValueError("Source journal changed during replay")
+            output = self.file("replay.json")
+            report = {"source": str(source), "source_sha256": digest, **self.provenance,
+                      "dataset": self.dataset, "release_hash": tasks[0].get("release_hash"), "grader_method": method,
+                      "selected": len(tasks), "submitted": len(records), "graded": len(results),
+                      "metrics": metrics, "grades": [
+                          {k: row[k] for k in ("item", "submitted", "method_status", "grade")} for row in results
+                      ]}
+            if compare_profile:
+                from las_mbpp.experiment_report import compare_profiles
+
+                peer = compare_profile.read_bytes()
+                report["comparison"] = compare_profiles(report, json.loads(peer))
+                report["comparison"]["peer_sha256"] = hashlib.sha256(peer).hexdigest()
+            if output.exists():
+                prior = output.read_bytes()
+                if json.loads(prior) != report:
+                    prior_path = self.file(f"replay.{hashlib.sha256(prior).hexdigest()}.json")
+                    if not prior_path.exists():
+                        atomic_write(prior_path, lambda path: path.write_bytes(prior))
+            write_json(output, report)
+            if any(row["grade"].get("evaluation_error") for row in results):
+                raise RuntimeError(f"Unresolved evaluation error. Review the saved grades at {output}")
+            print(f"Replayed {len(records)} submissions for {len(tasks)} selected tasks at {output}")
+
+    def grade_pending(self, tasks):
+        """Resume deferred grades against the immutable, complete inference journal."""
+        from las_mbpp.releases import sha256
+        from las_mbpp.scoring import grade_prediction
+
+        pending = {(task["split"], task["task_id"]): task for task in tasks
+                   if self.records[task["split"], task["task_id"]]["grade"].get("evaluation_status") == "pending"}
+        if not pending:
+            if self.file("grades.jsonl").exists() and self.file("grades.jsonl").stat().st_size:
+                raise ValueError("Stale grades without corresponding predictions")
+            return
+        source = self.journal_paths["tasks"]
+        digest = sha256(source)
+        path = self.file("grades.jsonl")
+        previous, _ = journals.recover(path, repair=True)
+        grades = {}
+        for row in previous:
+            key = (row["split"], row["task_id"])
+            if (key not in pending or key in grades or type(key[1]) not in (int, str)
+                    or row["source_sha256"] != digest or row["signature"] != self.signature()):
+                raise ValueError("Stale, duplicate or foreign grade")
+            if grade_outcome(row["score"]) not in ("correct", "incorrect", "invalid"):
+                raise ValueError("Unresolved grade in completed grade journal")
+            grades[key] = row
+        for key, task in pending.items():
+            record = self.records[key]
+            if key not in grades:
+                started = time.perf_counter()
+                score = grade_prediction(task, record["summary"]["final_code"])
+                row = dict(split=key[0], task_id=key[1], source_sha256=digest, signature=self.signature(),
+                           score=self.redact(score), scoring_seconds=time.perf_counter() - started)
+                if score["correct"] is not None:
+                    journals.append(path, row)
+            else:
+                row = grades[key]
+            score = row["score"]
+            record["grade"] = score
+            record["summary"].update(
+                outcome=grade_outcome(score), final_is_correct=score["correct"], valid_answer=score["valid_answer"],
+                scoring_seconds=row["scoring_seconds"], source_sha256=digest,
+                **{k: score[k] for k in ("evalplus_base_correct", "evalplus_plus_correct") if k in score},
+            )
+            write_json(self.record_path(key), record)
+        if sha256(source) != digest:
+            raise ValueError("Inference journal changed while grading")
+        if any(record["grade"].get("evaluation_error") for record in self.records.values()):
+            raise RuntimeError("Unresolved evaluation error. Resume to grade saved predictions.")
+
     @cached_property
     def provenance(self):
-        packages = {"llm-as-scheduler-mbpp", "datasets", "torch", "transformers", "evalplus", "httpx", "openpyxl"}
+        packages = {"llm-as-scheduler-mbpp", "datasets", "torch", "transformers", "evalplus", "httpx", "openpyxl",
+                    "pyarrow", "sympy", "pylatexenc", "math-verify", "huggingface-hub"}
         versions = {dist.metadata["Name"].lower(): dist.version for dist in importlib.metadata.distributions()
                     if dist.metadata.get("Name", "").lower() in packages}
         sources = Path(__file__).parent
@@ -669,7 +904,7 @@ class RunArtifacts:
             **self.provenance,
             "run_id": self.run_id, "started_at": self.opened_at, "settings": self.settings,
             "dataset": self.dataset, "planned_tasks": len(self.items) if self.configured else None,
-            "grader": "evalplus" if self.dataset.endswith("-plus") else "native_python",
+            "grader": self.settings.get("math_grader", "native_python" if self.dataset in ("mbpp", "humaneval") else self.dataset),
             "device": self.device,
             "dataset_release_hashes": self.dataset_release_hashes,
             "selection_sha256": hashlib.sha256(journals.json_line(self.items)).hexdigest(),
@@ -678,8 +913,16 @@ class RunArtifacts:
                        "export_excel": self.excel, "heartbeat_seconds": self.period},
         }
 
+    def recover_work(self):
+        # The event tail was repaired when the writer locks were acquired. Stream large logs.
+        committed = {record.get("task_attempt") for record in self.records.values()}
+        with self.journal_paths["events"].open("rb") as stream:
+            self.uncommitted = uncommitted_work(map(json.loads, stream), committed)
+
     def refresh_progress(self):
         self.summary = summarize(list(self.records.values()), len(self.items) if self.configured else None)
+        if self.uncommitted and self.uncommitted["task_attempts"]:
+            self.summary["uncommitted_work"] = self.uncommitted
         metadata = self.metadata()
         write_json(self.file("summary.json"), {
             "schema_version": 1, "status": self.status, "metadata": metadata, "summary": self.summary,

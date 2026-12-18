@@ -1,20 +1,31 @@
-"""Adapters for official function-synthesis benchmarks."""
+"""Official benchmark inputs, public projections and deterministic selection."""
 
 from __future__ import annotations
 
 import ast
+import csv
+import gzip
 import hashlib
 import json
 import os
-import time
-from copy import deepcopy
-from importlib.metadata import version
+import random
+import re
+from collections import Counter, defaultdict
 from pathlib import Path
+from string import ascii_uppercase
 
-from las_mbpp.telemetry import observe, span
+from las_mbpp import planning
+from las_mbpp.releases import release
+from las_mbpp.scoring import feasible, number
 
-DATASETS = ("mbpp", "mbpp-plus", "humaneval", "humaneval-plus")
 PLUS_NAMES = {"mbpp-plus": "mbpp", "humaneval-plus": "humaneval"}
+SELECTED_GRADES = {"math500", "natural-plan-meeting", "medxpertqa-text", "travelplanner-sole"}
+SIZES = {
+    "mbpp-plus": 378, "humaneval-plus": 164, "mmlu": 14042, "gsm8k": 1319, "math500": 500,
+    "masbench-reasoning": 300, "masbench-scheduling": 200, "natural-plan-meeting": 1000,
+    "travelplanner-sole": 1000, "medxpertqa-text": 2450, "hiddenbench-hidden": 65, "hiddenbench-full": 65,
+}
+DATASETS = ("mbpp", "humaneval", *SIZES)
 
 
 MBPP_RELEASE_URL = (
@@ -49,133 +60,260 @@ def sanitized_mbpp_records(split, hub_loader):
     return hub_loader("google-research-datasets/mbpp", "sanitized", split=split)
 
 
-def add_dataset_argument(parser) -> None:
-    parser.add_argument("--dataset", choices=DATASETS, default="mbpp")
+def dataset_name(name):
+    return {"mbppplus": "mbpp-plus", "humanevalplus": "humaneval-plus"}.get(name, name)
+
+
+def add_dataset_argument(parser):
+    parser.add_argument("--dataset", type=dataset_name, choices=DATASETS, default="mbpp")
+    parser.add_argument("--balanced_mmlu", action="store_true", help="Use the seeded 57 × 25 MMLU cohort.")
+    parser.add_argument("--vote_mode", choices=("decision", "measure", "strict"), default="decision",
+                        help="HiddenBench coordinator decision, diagnostic ballots or strict post majority.")
+    parser.add_argument("--format_retries", type=int, choices=range(4), default=0)
+    parser.add_argument("--math_grader", choices=("math-verify", "prm800k"), default="math-verify")
+    parser.add_argument("--probe", action="store_true", help="Check configured worker identities and exit.")
+
+
+def generation_args(parser, native_limit):
+    args = parser.parse_args()
+    if args.compare_profile and (not args.grade_only or not args.dataset.startswith("hiddenbench-")
+                                 or args.vote_mode == "decision"):
+        parser.error("--compare_profile needs --grade_only on HiddenBench with measured or strict votes")
+    if args.grade_only and (not args.resume or args.probe or args.dataset not in SIZES):
+        parser.error("--grade_only needs --resume with a benchmark dataset and cannot be combined with --probe")
+    if args.max_tokens is None:
+        extended = (*PLUS_NAMES, "natural-plan-meeting", "travelplanner-sole", "medxpertqa-text")
+        args.max_tokens = native_limit if args.dataset not in SIZES else (4096 if args.dataset in extended else 1024)
+    return args
 
 
 def load_official_problems(dataset):
-    try:
-        from evalplus import data
-        from evalplus.data.humaneval import get_human_eval
-    except ImportError as exc:
-        raise RuntimeError('Install the benchmark dependency with: pip install -e ".[evalplus]"') from exc
+    if dataset in PLUS_NAMES:
+        root, digest = release(dataset)
+        with gzip.open(root / "test.gz") as stream:
+            rows = [json.loads(line) for line in stream if line.strip()]
+        problems = {row["task_id"]: row for row in rows}
+        if len(rows) != SIZES[dataset] or len(problems) != len(rows):
+            raise ValueError(f"Unexpected {dataset} release")
+        return problems, digest
+    from evalplus.data.humaneval import get_human_eval
 
-    loaders = {
-        "humaneval": (get_human_eval, None),
-        "humaneval-plus": (data.get_human_eval_plus, data.get_human_eval_plus_hash),
-        "mbpp-plus": (data.get_mbpp_plus, data.get_mbpp_plus_hash),
-    }
-    loader, fingerprint = loaders[dataset]
-    return loader(), fingerprint() if fingerprint else None
+    return get_human_eval(), None
 
 
-def load_tasks(dataset, split, *, limit, task_ids, native_loader):
-    if dataset == "mbpp":
-        try:
-            return native_loader(split=split, limit=limit, task_ids=task_ids)
-        except (OSError, ValueError, ConnectionError) as exc:
-            raise RuntimeError(f"Cannot load sanitized MBPP split {split!r}. Check --splits or prepare a local copy with python -m las_mbpp.cli.prepare_data mbpp --mbpp-json PATH.") from exc
-    if split != "test":
-        raise ValueError(f"{dataset} has only an official test split. Use --splits test.")
-
-    try:
-        problems, release_hash = load_official_problems(dataset)
-    except (OSError, ValueError, ConnectionError) as exc:
-        raise RuntimeError(f"Could not prepare {dataset}. Run python -m las_mbpp.cli.prepare_data {dataset} with access to the official release.") from exc
-
-    from evalplus.eval._special_oracle import MBPP_OUTPUT_NOT_NONE_TASKS
-    from evalplus.gen.util import trusted_exec
-
-    problems = sorted(problems.values(), key=lambda p: int(p["task_id"].split("/")[-1]))
-    problems = [p for p in problems if task_ids is None or int(p["task_id"].split("/")[-1]) in task_ids]
-    if limit is not None:
-        problems = problems[:max(0, limit)]
-
-    tasks = []
-    for problem in problems:
-        benchmark_id = problem["task_id"]
-        entry = problem["entry_point"]
-        prompt = problem["prompt"]
-        reference = prompt + problem["canonical_solution"]
-        task = {
-            "split": split,
-            "task_id": int(benchmark_id.split("/")[-1]),
-            "benchmark_id": benchmark_id,
-            "benchmark_name": "MBPP+" if dataset == "mbpp-plus" else "HumanEval",
-            "description": prompt.strip(),
-            "prompt_stub": prompt,
-            "function_name": entry,
-            "setup_code": "",
-            "tests": [],
-            "reference_code": reference,
-        }
-        if dataset == "humaneval":
-            task["evaluation_tests"] = [problem["test"] + f"\ncheck({entry})"]
-        else:
-            suites = {}
-            preparation_start = time.perf_counter()
-            for field in ("base", "plus"):
-                inputs = problem[f"{field}_input"]
-                expected, timings = trusted_exec(
-                    reference, deepcopy(inputs), entry, record_time=True,
-                    output_not_none=dataset == "mbpp-plus" and entry in MBPP_OUTPUT_NOT_NONE_TASKS,
-                )
-                suites[field] = (inputs, expected, timings)
-            task.update(
-                evalplus=PLUS_NAMES[dataset], evalplus_version=version("evalplus"),
-                suites=suites, release_hash=release_hash, atol=problem["atol"],
-                reference_preparation_seconds=time.perf_counter() - preparation_start,
-            )
-        tasks.append(task)
-    return tasks
+def balanced_mmlu(tasks):
+    by_subject = defaultdict(list)
+    for task in tasks:
+        by_subject[task["private"]["subject"]].append(task)
+    if len(by_subject) != 57 or min(map(len, by_subject.values())) < 25:
+        raise ValueError("Expected 57 MMLU subjects with at least 25 items")
+    rng = random.Random(20260906)
+    samples = [rng.sample(by_subject[key], 25) for key in sorted(by_subject)]
+    return [task for group in zip(*samples, strict=True) for task in group]
 
 
-@observe("grader.evalplus_suite", "grading")
-def evaluate_plus_suite(task: dict, code: str, suite: str) -> dict:
-    from evalplus.eval import PASS, untrusted_check
+def options_text(options):
+    return "\n".join(f"{letter}. {value}" for letter, value in options.items())
 
-    inputs, expected, timings = task["suites"][suite]
-    start = time.perf_counter()
-    error = ""
-    try:
-        ast.parse(code)
-    except SyntaxError as exc:
-        error = f"Syntax error: {exc}"
-    if not code.strip():
-        error = "Empty candidate."
-    if error:
-        status, outcomes = "invalid", []
+
+def task_row(identifier, description, private, **extra):
+    if type(identifier) not in (int, str) or not str(identifier).strip() or not description.strip():
+        raise ValueError("Missing benchmark ID or question")
+    return dict(task_id=identifier, benchmark_id=identifier, description=description, private=private,
+                tests=[], prompt_stub="", function_name="", **extra)
+
+
+def mas_row(identifier, question, facts, answer, difficulty):
+    if any(not fact.strip() for fact in facts):
+        raise ValueError("Missing MASBench evidence")
+    query = (f"Question: {question}\n\nDesign a team with exactly {len(facts)} workers. "
+             "Each worker will receive separate private information during execution. "
+             "The final decision is based on their public responses.")
+    return task_row(identifier, query, answer, facts=facts, difficulty=difficulty)
+
+
+def calendar_rows(root):
+    question = ("Find one common 20-minute meeting for five participants on Day 1 through Day 5. "
+                "Use 10-minute increments. Every participant is unavailable 00:00–08:00, "
+                "12:00–14:00, and 18:00–20:00 each day. Use the private calendars. "
+                "Workers may propose slots without reproducing their calendars. "
+                "Return only `Day N HH:MM-HH:MM`.")
+
+    def minute(day, value):
+        hour, minute = map(int, value.split(":"))
+        return (day - 1) * 1440 + 60 * hour + minute
+
+    for count in range(2, 6):
+        for folder in sorted((root / str(count)).iterdir(), key=lambda p: int(p.name)):
+            facts, calendars = [], []
+            for member in range(1, 6):
+                data = json.loads((folder / f"Member{member}_final_schedule.json").read_text())
+                busy, days = [], defaultdict(list)
+                for activity in data["activities"]:
+                    day, duration = activity["date"], activity["duration"]
+                    days[day].append(duration)
+                    busy.append([minute(day, value) for value in duration.split("-")])
+                calendars.append(busy)
+                facts.append("\n".join(f"Day {d} busy intervals: {', '.join(days[d]) or 'none'}" for d in range(1, 6)))
+            meetings = json.loads((folder / "task_plans").read_text())["meeting"]["solutions"]
+            solutions = [[s["start_time"], s["end_time"]] for s in meetings]
+            if not solutions or any(b != a + 2 or not feasible(a * 10, calendars) for a, b in solutions):
+                raise ValueError("Inconsistent MASBench reference slot")
+            yield mas_row(f"{count}/{folder.name}", question, facts, dict(calendars=calendars, solutions=solutions),
+                          "complex" if count < 4 else "simple")
+
+
+def travel_rows(root):
+    with (root / "test.csv").open(newline="", encoding="utf8") as stream, (
+        root / "database/test_ref_info.jsonl"
+    ).open(encoding="utf8") as refs:
+        for i, (query, line) in enumerate(zip(csv.DictReader(stream), refs, strict=True), 1):
+            if query.get("idx") and int(query["idx"]) != i:
+                raise ValueError("TravelPlanner query order differs")
+            for key in ("days", "visiting_city_number", "people_number"):
+                query[key] = int(query[key])
+            query["budget"] = float(query["budget"])
+            for key in ("date", "local_constraint"):
+                query[key] = ast.literal_eval(query[key])
+            prompt = (query["query"] + "\n\nSole-Planning reference information:\n"
+                      + json.dumps(json.loads(line), ensure_ascii=False)
+                      + "\nSubmit only a JSON array with one object per trip day. Each object has the keys "
+                      + ", ".join(planning.FIELDS)
+                      + '. Start days at 1. Use "-" for an inapplicable activity and include each city with its activity name.')
+            yield task_row(f"travelplanner:test:{i}", prompt, query, days=query["days"], checker=str(root))
+
+
+def project(dataset, root):
+    if dataset == "masbench-scheduling":
+        yield from calendar_rows(root / "calendars")
+    elif dataset == "masbench-reasoning":
+        for row in json.loads((root / "reasoning.json").read_text()):
+            facts = ["\n".join(f"{title}: {' '.join(parts)}" for title, parts in row["context"][agent])
+                     for agent in ("agent_a", "agent_b")]
+            yield mas_row(row["id"], row["question"] + "\nReturn only the concise answer.",
+                          facts, row["answer"], row["level"])
+    elif dataset.startswith("hiddenbench-"):
+        for row in json.loads((root / "benchmark.json").read_text()):
+            for key in ("hidden_information", "shared_information", "possible_answers"):
+                if not isinstance(row[key], list) or not row[key] or any(not s.strip() for s in row[key]):
+                    raise ValueError("Invalid HiddenBench facts or choices")
+            facts, answers = row["hidden_information"], row["possible_answers"]
+            if not row["description"].strip() or len(set(answers)) != len(answers) or len(answers) > 26:
+                raise ValueError("Invalid HiddenBench description or choices")
+            options = dict(zip(ascii_uppercase[:len(answers)], answers, strict=True))
+            shared = "\n".join("- " + fact for fact in row["shared_information"])
+            prompt = (f"Question: {row['description']}\n\nShared information:\n{shared}\n\nChoices:\n"
+                      f"{options_text(options)}\n\nDesign a team with exactly {len(facts)} workers. "
+                      "Each worker will receive its evidence during execution. "
+                      "Use the worker outputs to choose an answer. Return only the choice label.")
+            yield task_row(row["id"], prompt, ascii_uppercase[answers.index(row["correct_answer"])],
+                           options=options, facts=facts, scenario_family_id=row.get("scenario_family_id"))
+    elif dataset == "travelplanner-sole":
+        yield from travel_rows(root)
+    elif dataset == "natural-plan-meeting":
+        for key, row in json.loads((root / "meeting.json").read_text()).items():
+            prompt = (row["prompt_0shot"] + "\nSubmit one plan using these exact step forms, with times like 9:07AM."
+                      "\nYou start at LOCATION at TIME.\nYou travel to LOCATION in N minutes and arrive at TIME."
+                      "\nYou wait until TIME.\nYou meet NAME for N minutes from TIME to TIME.")
+            yield task_row(key, prompt, {k: row[k] for k in ("constraints", "dist_matrix", "golden_plan", "num_people")})
+    elif dataset == "mmlu":
+        from pyarrow.parquet import read_table
+
+        for index, row in enumerate(read_table(root / "test.parquet").to_pylist()):
+            question = row["question"].strip()
+            if not question or len(row["choices"]) != 4 or type(row["answer"]) is not int or row["answer"] not in range(4):
+                raise ValueError("Malformed MMLU input")
+            options = dict(zip("ABCD", row["choices"], strict=True))
+            query = f"{question}\nChoices:\n{options_text(options)}\nReturn only the choice label."
+            yield task_row(f"mmlu:test:{index}", query, dict(label="ABCD"[row["answer"]], subject=row["subject"]),
+                           options=options)
     else:
-        with span("grader.evalplus_execute", "grading", suite=suite, inputs=len(inputs)):
-            status, outcomes = untrusted_check(
-                task["evalplus"], code, inputs, task["function_name"], expected=expected,
-                atol=task["atol"], ref_time=timings, fast_check=False,
-            )
-    passed_count = sum(bool(value) for value in outcomes)
-    feedback = f"Official EvalPlus {suite} suite: {status} ({passed_count}/{len(inputs)})."
-    return {
-        "code": code,
-        "pass_count": passed_count,
-        "total_count": len(inputs),
-        "passed_all": status == PASS,
-        "exec_status": feedback,
-        "exec_error": error or (status if status not in {PASS, "fail"} else ""),
-        "failures": [],
-        "feedback_text": error or feedback,
-        "eval_latency_sec": time.perf_counter() - start,
-    }
+        with (root / "test.jsonl").open(encoding="utf8") as stream:
+            for i, row in enumerate(map(json.loads, stream)):
+                if dataset == "math500":
+                    yield task_row(row.get("unique_id") or f"math500:test:{i}",
+                                   row["problem"] + "\nReturn only the final mathematical answer.", row["answer"])
+                elif dataset == "gsm8k":
+                    match = re.search(r"(?m)^####\s*([-+\d,.]+)\s*$", row["answer"])
+                    if not row["question"].strip() or not match or number(match[1]) is None:
+                        raise ValueError("Invalid GSM8K reference or question")
+                    yield task_row(f"gsm8k:test:{i}", row["question"].strip() + "\nReturn only the final number.",
+                                   match[1].replace(",", ""))
+                elif dataset == "medxpertqa-text":
+                    if not row["question"].strip() or row["label"] not in row["options"]:
+                        raise ValueError("Invalid MedXpertQA question or answer key")
+                    prompt = f"{row['question']}\nChoices:\n{options_text(row['options'])}\nSubmit only the final choice label."
+                    yield task_row(row["id"], prompt, {k: row.get(k) for k in ("label", "question_type", "medical_task")},
+                                   options=row["options"])
 
 
-@observe("evaluation.final_scoring", "grading")
-def final_benchmark_score(task: dict, code: str, base: dict) -> dict:
-    if "evalplus" not in task:
-        return {}
-    plus = evaluate_plus_suite(task, code, "plus")
-    return {
-        "evalplus_base_correct": bool(base["passed_all"]),
-        "evalplus_plus_correct": bool(base["passed_all"] and plus["passed_all"]),
-        "plus_tests_passed": plus["pass_count"],
-        "plus_tests_total": plus["total_count"],
-        "plus_exec_status": plus["exec_status"],
-        "plus_latency_sec": plus["eval_latency_sec"],
-    }
+def load_tasks(dataset, split, *, limit, task_ids, native_loader, balanced=False, vote_mode="decision", math_grader="math-verify"):
+    if limit is not None and limit < 0:
+        raise ValueError("Negative sample limits are invalid")
+    if dataset == "mbpp":
+        if split not in MBPP_SPLITS:
+            raise ValueError("Unsupported MBPP split")
+        return native_loader(split=split, limit=limit or None, task_ids=task_ids)
+    if dataset.startswith("masbench-"):
+        levels = ("easy", "hard") if dataset.endswith("reasoning") else ("simple", "complex")
+        if split not in ("test", *levels):
+            raise ValueError("Unknown MASBench difficulty")
+    elif split != "test":
+        raise ValueError(f"{dataset} has only an official test split")
+    if dataset in PLUS_NAMES or dataset == "humaneval":
+        problems, digest = load_official_problems(dataset)
+        tasks = []
+        for key, row in problems.items():
+            entry, prompt = row["entry_point"], row["prompt"]
+            if dataset == "humaneval":
+                tasks.append(dict(task_id=int(key.split("/")[-1]), benchmark_id=key, split=split, tests=[],
+                                  description=prompt.strip(), prompt_stub=prompt, function_name=entry,
+                                  benchmark_name="HumanEval", reference_code=prompt + row["canonical_solution"],
+                                  evaluation_tests=[row["test"] + f"\ncheck({entry})"]))
+            else:
+                query = ("Task domain: code_generation\nOutput contract: complete_executable_python3_program\n"
+                         "Implement the Python function below. Return the entire Python solution.\n\n" + prompt)
+                task = task_row(key, query, row, evalplus=PLUS_NAMES[dataset])
+                task["function_name"] = entry
+                tasks.append(task)
+    else:
+        root, digest = release(dataset)
+        tasks = list(project(dataset, root))
+    index = {str(t["task_id"]): t for t in tasks}
+    if len(index) != len(tasks) or len(tasks) != SIZES.get(dataset, 164):
+        raise ValueError(f"Duplicate ID or incorrect {dataset} release size")
+    if dataset.startswith("masbench-"):
+        if Counter(t["difficulty"] for t in tasks) != dict(zip(levels, (200 if dataset.endswith("reasoning") else 100, 100), strict=True)):
+            raise ValueError("Wrong MASBench difficulty counts")
+        if split != "test":
+            tasks = [t for t in tasks if t["difficulty"] == split]
+    if dataset == "mmlu" and (balanced or limit and limit <= 1425):
+        tasks = balanced_mmlu(tasks)
+    if task_ids is not None:
+        if any(type(k) not in (str, int) for k in task_ids):
+            raise ValueError("Invalid task ID type")
+        if limit:
+            raise ValueError("Exact IDs conflict with a sample limit")
+        lookup = {str(t["task_id"]): t for t in tasks}
+        requested = [str(value) for value in task_ids]
+        if dataset in PLUS_NAMES:
+            prefix = "Mbpp" if dataset == "mbpp-plus" else "HumanEval"
+            requested = [f"{prefix}/{key}" if key.isdigit() else key for key in requested]
+        if not requested or len(set(requested)) != len(requested) or not set(requested) <= lookup.keys():
+            raise ValueError("Empty, duplicate or foreign task IDs")
+        tasks = [lookup[key] for key in requested]
+    if limit:
+        tasks = tasks[:limit]
+    if dataset == "humaneval":
+        return tasks
+    if dataset == "math500" and math_grader == "prm800k":
+        checker = str(release("prm800k")[0])
+    for task in tasks:
+        task.update(dataset=dataset, split=split, release_hash=digest)
+        if "facts" in task:
+            task["agents"] = list(ascii_uppercase[:len(task["facts"])])
+        if dataset.startswith("hiddenbench"):
+            task["vote_mode"] = vote_mode
+        if dataset == "math500" and math_grader == "prm800k":
+            task["checker"] = checker
+    return tasks

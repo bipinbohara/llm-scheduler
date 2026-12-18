@@ -8,7 +8,6 @@ import os
 import re
 import sys
 import time
-import traceback
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -22,14 +21,16 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from las_mbpp.config import DEFAULT_RESULTS_DIR  # noqa: E402
-from las_mbpp.benchmarks import add_dataset_argument, evaluate_plus_suite, final_benchmark_score, load_tasks, sanitized_mbpp_records
+from las_mbpp.benchmarks import add_dataset_argument, generation_args, sanitized_mbpp_records
+from las_mbpp.scoring import stage_check
+from las_mbpp.workflows.submission import configure_benchmark, probe_models, run_submission, select_tasks
 from las_mbpp.evaluation import run_native_evaluation
-from las_mbpp.local_models import LocalChatClient, get_local_model, positive_int
-from las_mbpp.telemetry import HTTP_HOOKS, event, model_node, observe, span, submit
+from las_mbpp.local_models import BindingError, LocalChatClient, get_local_model, positive_int
+from las_mbpp.telemetry import HTTP_HOOKS, event, model_node, observe, submit
 from las_mbpp.run_artifacts import RunArtifacts, TracedClient, add_run_arguments, public_url, url_secrets
 from las_mbpp.prompts import (  # noqa: E402
-    CODING_SYSTEM_PROMPT,
-    CONSENSUS_SYSTEM_PROMPT,
+    worker_system,
+    consensus_system,
     build_consensus_prompt,
     build_debate_initial_prompt,
     build_debate_revision_prompt,
@@ -169,120 +170,20 @@ def strip_to_code(raw: str, expected_name: Optional[str] = None) -> str:
     return code.strip()
 
 
-def _summarize_failures(failures: List[Dict[str, Any]], max_items: int = 5) -> str:
-    if not failures:
-        return "All tests passed."
-    lines = []
-    for item in failures[:max_items]:
-        lines.append(
-            f"Test #{item.get('index', 0) + 1}: {item.get('error_type', 'Error')} | "
-            f"{item.get('error_message', '')} | {item.get('test_case', '')}"
-        )
-    if len(failures) > max_items:
-        lines.append(f"... ({len(failures) - max_items} more failures omitted)")
-    return "\n".join(lines)
-
-
-def _evaluate_code_worker(code: str, setup_code: str, tests: List[str]) -> Dict[str, Any]:
-    namespace: Dict[str, Any] = {}
-    failures: List[Dict[str, Any]] = []
-    tests = tests or []
-    total_count = len(tests)
-
-    try:
-        if not code.strip():
-            raise SyntaxError("Empty candidate.")
-        ast.parse(code)
-    except SyntaxError as exc:
-        tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-        return {
-            "pass_count": 0,
-            "total_count": total_count,
-            "passed_all": False,
-            "exec_status": "Compilation failed.",
-            "exec_error": f"Syntax error: {exc}",
-            "failures": [],
-            "feedback_text": f"Syntax error: {exc}\n{tb}",
-        }
-
-    try:
-        if setup_code:
-            exec(setup_code, namespace)
-        exec(code, namespace)
-    except Exception as exc:  # noqa: BLE001
-        tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-        return {
-            "pass_count": 0,
-            "total_count": total_count,
-            "passed_all": False,
-            "exec_status": "Runtime failure before tests.",
-            "exec_error": f"Execution failed: {exc}",
-            "failures": [],
-            "feedback_text": f"Execution failed: {exc}\n{tb}",
-        }
-
-    pass_count = 0
-    for idx, test in enumerate(tests):
-        try:
-            exec(test, namespace)
-            pass_count += 1
-        except AssertionError as exc:
-            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-            failures.append(
-                {
-                    "index": idx,
-                    "test_case": test,
-                    "error_type": "AssertionError",
-                    "error_message": str(exc),
-                    "traceback": tb,
-                }
-            )
-        except Exception as exc:  # noqa: BLE001
-            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-            failures.append(
-                {
-                    "index": idx,
-                    "test_case": test,
-                    "error_type": type(exc).__name__,
-                    "error_message": str(exc),
-                    "traceback": tb,
-                }
-            )
-
-    passed_all = pass_count == total_count and not failures
-    if total_count == 0:
-        exec_status = "No official tests provided."
-        passed_all = True
-    elif passed_all:
-        exec_status = "All tests passed."
-    else:
-        exec_status = "Completed with failing tests."
-
-    return {
-        "pass_count": pass_count,
-        "total_count": total_count,
-        "passed_all": passed_all,
-        "exec_status": exec_status,
-        "exec_error": None,
-        "failures": failures,
-        "feedback_text": _summarize_failures(failures),
-    }
-
-
 @observe("grader.evaluate_candidate", "grading")
 def evaluate_code(
     task: Dict[str, Any], raw_completion: str, timeout_sec: float = DEFAULT_EVAL_TIMEOUT,
     *, source_call_id: str | None = None, stage: str | None = None,
 ) -> Dict[str, Any]:
+    if "dataset" in task:
+        return stage_check(task, raw_completion, stage)
     expected_name = task.get("function_name")
     code = strip_to_code(raw_completion, expected_name=expected_name)
-    if "evalplus" in task:
-        return evaluate_plus_suite(task, code, "base")
     tests = task.get("evaluation_tests", task.get("tests", [])) or []
     t0 = time.perf_counter()
     try:
         result = run_native_evaluation(
-            _evaluate_code_worker, code, task.get("setup_code", "") or "", list(tests), timeout_sec,
+            code, task.get("setup_code", "") or "", list(tests), timeout_sec, private="evaluation_tests" in task,
         )
     except TimeoutError:
         result = {
@@ -294,6 +195,8 @@ def evaluate_code(
             "failures": [],
             "feedback_text": "Evaluation timed out.",
         }
+    except RuntimeError:
+        raise
     except Exception as exc:  # noqa: BLE001
         result = {
             "pass_count": 0,
@@ -458,6 +361,8 @@ def _parallel_calls(
             req = requests[agent]
             try:
                 results[agent] = fut.result()
+            except BindingError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 est_input = _estimate_tokens(req["system_prompt"]) + _estimate_tokens(req["user_prompt"])
                 results[agent] = {
@@ -499,7 +404,7 @@ def _parse_consensus_choice(raw_text: str, valid_agents: List[str]) -> Tuple[Opt
                     letter = m.group(0).upper()
                     if letter in valid_agents:
                         return letter, reason
-    m = re.search(r"\b([A-C])\b", raw_text or "", flags=re.I)
+    m = re.search(rf"\b([{''.join(valid_agents)}])\b", raw_text or "", flags=re.I)
     if m:
         letter = m.group(1).upper()
         if letter in valid_agents:
@@ -577,11 +482,12 @@ def run_pipeline_for_task(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any], str]:
     rows: List[Dict[str, Any]] = []
     stage_index = 0
-    debate_agents = ["A", "B", "C"]
+    debate_agents = task.get("agents", ["A", "B", "C"])
 
     initial_requests: Dict[str, Dict[str, str]] = {}
     for agent in debate_agents:
         prompt = build_debate_initial_prompt(
+            benchmark=task if "dataset" in task else None,
             task_description=task["description"],
             function_stub=task["prompt_stub"],
             function_name_from_tests=task["function_name"],
@@ -591,7 +497,7 @@ def run_pipeline_for_task(
             benchmark_name=task.get("benchmark_name", "MBPP"),
         )
         initial_requests[agent] = {
-            "system_prompt": CODING_SYSTEM_PROMPT,
+            "system_prompt": worker_system(task),
             "user_prompt": prompt,
             "model": model,
         }
@@ -618,7 +524,7 @@ def run_pipeline_for_task(
                 stage_name="debate_initial",
                 agent_name=f"debate_agent_{agent}",
                 model_name=model,
-                system_prompt=CODING_SYSTEM_PROMPT,
+                system_prompt=worker_system(task),
                 input_prompt=initial_requests[agent]["user_prompt"],
                 output_text=llm_res["output_text"],
                 workflow_call_id=llm_res.get("_trace_call_id"),
@@ -636,6 +542,7 @@ def run_pipeline_for_task(
     for agent in debate_agents:
         peers = {a: initial_outputs[a]["code"] for a in debate_agents if a != agent}
         prompt = build_debate_revision_prompt(
+            benchmark=task if "dataset" in task else None,
             task_description=task["description"],
             function_stub=task["prompt_stub"],
             function_name_from_tests=task["function_name"],
@@ -646,7 +553,7 @@ def run_pipeline_for_task(
             tests_preview_limit=tests_preview_limit,
         )
         final_debate_requests[agent] = {
-            "system_prompt": CODING_SYSTEM_PROMPT,
+            "system_prompt": worker_system(task),
             "user_prompt": prompt,
             "model": model,
         }
@@ -675,7 +582,7 @@ def run_pipeline_for_task(
                 stage_name="debate_final",
                 agent_name=f"debate_agent_{agent}",
                 model_name=model,
-                system_prompt=CODING_SYSTEM_PROMPT,
+                system_prompt=worker_system(task),
                 input_prompt=final_debate_requests[agent]["user_prompt"],
                 output_text=llm_res["output_text"],
                 workflow_call_id=llm_res.get("_trace_call_id"),
@@ -691,6 +598,7 @@ def run_pipeline_for_task(
 
     candidate_codes = {agent: final_outputs[agent]["code"] for agent in debate_agents}
     consensus_prompt = build_consensus_prompt(
+        benchmark=task if "dataset" in task else None,
         task_description=task["description"],
         function_stub=task["prompt_stub"],
         function_name_from_tests=task["function_name"],
@@ -700,7 +608,7 @@ def run_pipeline_for_task(
     )
     consensus_res = model_node(
         client, "consensus", "consensus_agent",
-        system_prompt=CONSENSUS_SYSTEM_PROMPT,
+        system_prompt=consensus_system(task),
         user_prompt=consensus_prompt,
         model=model,
     )
@@ -731,7 +639,7 @@ def run_pipeline_for_task(
             stage_name="consensus",
             agent_name="consensus_agent",
             model_name=model,
-            system_prompt=CONSENSUS_SYSTEM_PROMPT,
+            system_prompt=consensus_system(task),
             input_prompt=consensus_prompt,
             output_text=consensus_res["output_text"],
             workflow_call_id=consensus_res.get("_trace_call_id"),
@@ -748,6 +656,7 @@ def run_pipeline_for_task(
     )
 
     reflection_prompt = build_reflection_prompt(
+        benchmark=task if "dataset" in task else None,
         task_description=task["description"],
         function_stub=task["prompt_stub"],
         function_name_from_tests=task["function_name"],
@@ -755,7 +664,7 @@ def run_pipeline_for_task(
     )
     reflection_res = model_node(
         client, "reflection", "reflection_agent",
-        system_prompt=CODING_SYSTEM_PROMPT,
+        system_prompt=worker_system(task),
         user_prompt=reflection_prompt,
         model=model,
     )
@@ -771,7 +680,7 @@ def run_pipeline_for_task(
             stage_name="reflection",
             agent_name="reflection_agent",
             model_name=model,
-            system_prompt=CODING_SYSTEM_PROMPT,
+            system_prompt=worker_system(task),
             input_prompt=reflection_prompt,
             output_text=reflection_res["output_text"],
             workflow_call_id=reflection_res.get("_trace_call_id"),
@@ -786,6 +695,7 @@ def run_pipeline_for_task(
     )
 
     verification_prompt = build_verification_prompt(
+        benchmark=task if "dataset" in task else None,
         task_description=task["description"],
         function_stub=task["prompt_stub"],
         function_name_from_tests=task["function_name"],
@@ -795,7 +705,7 @@ def run_pipeline_for_task(
     )
     verification_res = model_node(
         client, "verification", "verification_agent",
-        system_prompt=CODING_SYSTEM_PROMPT,
+        system_prompt=worker_system(task),
         user_prompt=verification_prompt,
         model=model,
     )
@@ -811,7 +721,7 @@ def run_pipeline_for_task(
             stage_name="verification",
             agent_name="verification_agent",
             model_name=model,
-            system_prompt=CODING_SYSTEM_PROMPT,
+            system_prompt=worker_system(task),
             input_prompt=verification_prompt,
             output_text=verification_res["output_text"],
             workflow_call_id=verification_res.get("_trace_call_id"),
@@ -826,7 +736,7 @@ def run_pipeline_for_task(
     )
 
     testing_eval = evaluate_test_node(task, verified_code, timeout_sec=eval_timeout_sec,
-                                      source_call_id=verification_res.get("_trace_call_id"))
+                                      source_call_id=verification_res.get("_trace_call_id"), stage="testing")
     testing_output = _safe_json_dumps(
         {
             "exec_status": testing_eval.get("exec_status", ""),
@@ -845,7 +755,7 @@ def run_pipeline_for_task(
             agent_name="testing_stage",
             model_name="local_python_tester",
             system_prompt="",
-            input_prompt="Run official MBPP tests against verification output.",
+            input_prompt="Check public format." if "dataset" in task else "Run official MBPP tests against verification output.",
             output_text=testing_output,
             output_code=verified_code,
             input_tokens=0,
@@ -858,17 +768,18 @@ def run_pipeline_for_task(
     )
 
     correction_prompt = build_error_correction_prompt(
+        benchmark=task if "dataset" in task else None,
         task_description=task["description"],
         function_stub=task["prompt_stub"],
         function_name_from_tests=task["function_name"],
         verified_code=verified_code,
-        test_feedback=build_test_feedback(testing_eval),
+        test_feedback=testing_eval["feedback_text"] if "dataset" in task else build_test_feedback(testing_eval),
         tests=task["tests"],
         tests_preview_limit=tests_preview_limit,
     )
     correction_res = model_node(
         client, "error_correction", "error_correction_agent",
-        system_prompt=CODING_SYSTEM_PROMPT,
+        system_prompt=worker_system(task),
         user_prompt=correction_prompt,
         model=model,
     )
@@ -884,7 +795,7 @@ def run_pipeline_for_task(
             stage_name="error_correction",
             agent_name="error_correction_agent",
             model_name=model,
-            system_prompt=CODING_SYSTEM_PROMPT,
+            system_prompt=worker_system(task),
             input_prompt=correction_prompt,
             output_text=correction_res["output_text"],
             workflow_call_id=correction_res.get("_trace_call_id"),
@@ -938,18 +849,6 @@ def load_mbpp_sanitized_tasks(
     return tasks
 
 
-def _parse_task_ids(raw: Optional[str]) -> Optional[set[int]]:
-    if not raw:
-        return None
-    ids: set[int] = set()
-    for part in raw.split(","):
-        chunk = part.strip()
-        if not chunk:
-            continue
-        ids.add(int(chunk))
-    return ids or None
-
-
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description=(
@@ -959,12 +858,12 @@ def parse_args() -> argparse.Namespace:
     )
     add_dataset_argument(ap)
     add_run_arguments(ap)
-    ap.add_argument("--splits", type=str, default="train,test", help="Comma-separated MBPP splits.")
+    ap.add_argument("--splits", type=str, default=None, help="Comma-separated MBPP splits.")
     ap.add_argument("--limit_per_split", type=int, default=None, help="Optional limit per split.")
     ap.add_argument("--task_ids", type=str, default=None, help="Optional comma-separated task_ids filter.")
     ap.add_argument("--model", type=str, default=DEFAULT_MODEL, help="Model name for the selected backend.")
     ap.add_argument("--llm_api", choices=["anthropic", "minimax", "local"], default="anthropic")
-    ap.add_argument("--max_tokens", type=positive_int, default=DEFAULT_MAX_TOKENS, help="max_tokens per model call.")
+    ap.add_argument("--max_tokens", type=positive_int, default=None, help="max_tokens per model call.")
     ap.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE, help="Sampling temperature.")
     ap.add_argument(
         "--eval_timeout_sec",
@@ -988,21 +887,32 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--overwrite", action="store_true", help="Overwrite existing per-task CSV files.")
     ap.add_argument("--anthropic_api_key", type=str, default=None, help="Overrides ANTHROPIC_API_KEY.")
     ap.add_argument("--anthropic_base_url", type=str, default=None, help="Overrides ANTHROPIC_BASE_URL.")
-    return ap.parse_args()
+    return generation_args(ap, DEFAULT_MAX_TOKENS)
 
 
 def main() -> None:
     args = parse_args()
-    splits = list(dict.fromkeys(s.strip() for s in args.splits.split(",") if s.strip()))
+    raw_splits = args.splits or ("train,test" if args.dataset == "mbpp" else "test")
+    splits = list(dict.fromkeys(s.strip() for s in raw_splits.split(",") if s.strip()))
     if not splits:
         splits = list(DEFAULT_SPLITS)
-    task_ids = _parse_task_ids(args.task_ids)
+    if args.grade_only:
+        selected = select_tasks(args, splits, load_mbpp_sanitized_tasks)
+        return RunArtifacts(args).replay([task for batch in selected for task in batch], args.compare_profile)
 
     api_key = args.anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY")
     base_url = args.anthropic_base_url or os.environ.get("ANTHROPIC_BASE_URL")
     secrets = [api_key, *url_secrets(base_url)]
     if args.llm_api == "local":
-        secrets.append(get_local_model(args.model).key())
+        client = LocalChatClient(max_tokens=args.max_tokens, temperature=args.temperature, baseline=True)
+        binding = get_local_model(args.model, client.registry)
+        binding.endpoint()
+        secrets.append(binding.key())
+
+    if args.probe:
+        if args.llm_api != "local":
+            raise ValueError("--probe requires --llm_api local")
+        return probe_models((client, args.model))
 
     with RunArtifacts(args, secrets) as run:
         run.log("Initializing generation provider")
@@ -1011,10 +921,7 @@ def main() -> None:
                 "ANTHROPIC_API_KEY is not set. Export it or pass --anthropic_api_key."
             )
 
-        if args.llm_api == "local":
-            get_local_model(args.model).endpoint()
-            client = LocalChatClient(max_tokens=args.max_tokens, temperature=args.temperature)
-        else:
+        if args.llm_api != "local":
             client = AnthropicChatClient(
                 api_key=api_key,
                 base_url=base_url,
@@ -1023,36 +930,34 @@ def main() -> None:
             )
 
         run.log("Loading evaluation dataset")
-        tasks = [
-            task for split in splits
-            for task in load_tasks(args.dataset, split, limit=args.limit_per_split, task_ids=task_ids,
-                                   native_loader=load_mbpp_sanitized_tasks)
-        ]
+        tasks_by_split = select_tasks(args, splits, load_mbpp_sanitized_tasks)
+        tasks = [task for split_tasks in tasks_by_split for task in split_tasks]
         if not tasks:
             raise ValueError("No tasks matched. Check --splits, --task_ids and --limit_per_split.")
 
         settings = {
             "workflow": "baseline", "dataset": args.dataset, "splits": splits,
-            "limit_per_split": args.limit_per_split, "task_ids": sorted(task_ids) if task_ids else None,
+            "limit_per_split": args.limit_per_split, "task_ids": args.task_ids,
             "llm_api": args.llm_api, "model": args.model, "max_tokens": args.max_tokens,
             "temperature": args.temperature, "anthropic_base_url": public_url(base_url),
-            "local_base_url": get_local_model(args.model).endpoint() if args.llm_api == "local" else "",
+            "local_base_url": binding.endpoint() if args.llm_api == "local" else "",
             "eval_timeout_sec": args.eval_timeout_sec, "tests_preview_limit": args.tests_preview_limit,
             "excel": args.excel,
         }
-        run.configure(settings, tasks)
+        configure_benchmark(run, args, settings, tasks, client)
         for task in tasks:
             if run.completed(task):
                 continue
             with run.task(task) as trace:
                 traced = TracedClient(client, "workflow")
                 start = time.perf_counter()
-                rows, final_eval, code = run_pipeline_for_task(
+                rows, final_eval, code, extra = run_submission(
+                    run_pipeline_for_task,
                     run_id=run.run_id, task=task, client=traced, model=args.model,
                     eval_timeout_sec=args.eval_timeout_sec, tests_preview_limit=args.tests_preview_limit,
                 )
-                extra = final_benchmark_score(task, code, final_eval)
             run.save(task, rows, final_eval, code, traced.calls, time.perf_counter() - start, extra, trace)
+        run.grade_pending(tasks)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import threading
 import time
@@ -8,7 +9,7 @@ import pytest
 
 from las_mbpp.checkpoints import checkpoint_identity
 from las_mbpp.cli import run_from_config
-from las_mbpp.local_models import LOCAL_MODELS, LocalChatClient
+from las_mbpp.local_models import LOCAL_MODELS, BindingError, LocalChatClient, bindings, reply_text
 from las_mbpp.workflows import mbpp_baseline, mbpp_las_distilbert
 
 
@@ -17,9 +18,15 @@ ROUTER = "openai/gpt-oss-120b"
 
 
 @pytest.fixture
-def local_endpoint(monkeypatch):
+def replies():
+    return {}
+
+
+@pytest.fixture
+def local_endpoint(monkeypatch, replies):
     pytest.importorskip("httpx")
     requests = []
+    response = replies
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -31,11 +38,18 @@ def local_endpoint(monkeypatch):
                 content = "import math\n\ndef helper(x):\n    return x\n\ndef increment(x):\n    return math.floor(helper(x)) + 1"
                 if "consensus" in request["messages"][0]["content"].lower():
                     content = '{"selected_agent": "A"}'
+            if response.get("content") is not None and request["model"] != ROUTER:
+                content = response["content"](request)
+            status = response["statuses"].pop(0) if response.get("statuses") else 200
             body = json.dumps({
-                "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                "model": response.get("identity", request["model"]),
+                "choices": [{"message": response.get("message", {"content": content}),
+                             "finish_reason": response.get("finish", "stop")}],
                 "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
             }).encode()
-            self.send_response(200)
+            self.send_response(status)
+            if status == 302:
+                self.send_header("Location", "/unexpected")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -84,6 +98,7 @@ def test_every_local_profile_uses_its_own_endpoint_and_optional_key(monkeypatch,
         assert authorization == ("Bearer sample-local-test-key" if name == ROUTER else None)
         assert request["max_tokens"] == 42
         assert request["model"] == name
+        assert client.probe(name)["reported_model"] == name
 
 
 def journal_rows(path):
@@ -139,6 +154,8 @@ def test_baseline_config_resumes_after_interruption(monkeypatch, tmp_path, local
     assert next(run.glob("experiment.tasks.jsonl.tail-*.bak")).read_bytes() == b'{"partial":'
     report = json.loads((run / "experiment.json").read_text())
     assert report["status"] == "completed"
+    assert report["summary"]["uncommitted_work"]["task_attempts"] == 1
+    assert report["summary"]["uncommitted_work"]["logical_calls"] == 0
     assert report["summary"]["known_total_tokens"] == 100
     assert report["summary"]["logical_calls"] == report["summary"]["http_attempts"] == 20
     assert report["summary"]["accuracy"] == 1
@@ -173,7 +190,7 @@ def test_baseline_config_resumes_after_interruption(monkeypatch, tmp_path, local
         launch(monkeypatch, "configs/mbpp_local_baseline.yaml", *args, "--resume", run.name, "--max_tokens", 77)
 
 
-def test_las_config_uses_separate_router_and_strict_checkpoint(monkeypatch, tmp_path, local_endpoint):
+def test_las_config_uses_separate_router_and_strict_checkpoint(monkeypatch, tmp_path, local_endpoint, replies):
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
     from transformers import DistilBertConfig, DistilBertForSequenceClassification, DistilBertTokenizerFast
@@ -216,6 +233,24 @@ def test_las_config_uses_separate_router_and_strict_checkpoint(monkeypatch, tmp_
         stream.write(b"corrupt")
     with pytest.raises(ValueError, match="different SHA-256"):
         launch(monkeypatch, "configs/mbpp_local_las.yaml", *args, "--gate_checkpoint_path", checkpoint, "--resume", run.name)
+    from las_mbpp.benchmarks import task_row
+    from las_mbpp.workflows import submission
+
+    task = task_row("id", "Name a color", "red", dataset="masbench-reasoning", split="test",
+                    facts=["private-canary-1", "private-canary-2"], agents=["A", "B"])
+    monkeypatch.setattr(submission, "load_tasks", lambda *a, **k: [task])
+    replies["content"] = lambda request: "red"
+    launch(monkeypatch, "configs/mbpp_local_las.yaml", *args, "--gate_checkpoint_path", checkpoint,
+           "--dataset", task["dataset"])
+    path, = (out / task["dataset"]).iterdir()
+    record, = journal_rows(path / "experiment.tasks.jsonl")
+    assert record["grade"]["f1"] == 1 and record["summary"]["final_route_action"] == "early_exit"
+    assert record["execution"]["allocated_workers"] == 2
+    assert record["execution"]["participating_workers"] == ["debate_agent_A"]
+    assert "private-canary-1" in json.dumps(local_endpoint[-2])
+    assert "private-canary" not in json.dumps(local_endpoint[-1])
+    for file in (*path.glob("*.json*"), path / "run.log"):
+        assert "private-canary" not in file.read_text()
     control = mbpp_las_distilbert.get_or_create_gate_scorer(
         model_name=str(model_dir), checkpoint_path=None, max_length=32, seed=7,
     )
@@ -229,7 +264,332 @@ def test_gate_pointer_and_native_timeout(tmp_path):
     with pytest.raises(ValueError, match="Git LFS pointer"):
         checkpoint_identity(pointer, 0)
     task = {"function_name": "increment", "tests": ["assert increment(0) == 1"]}
+    from las_mbpp.evaluation import probe_grader
+
+    probe_grader()  # The one-time sandbox preflight precedes timed execution.
     start = time.perf_counter()
     result = mbpp_baseline.evaluate_code(task, "while True: pass", timeout_sec=0.05)
     assert result["exec_error"] == "Timeout"
     assert time.perf_counter() - start < 5
+
+
+@pytest.mark.skipif(not os.getenv("BENCHMARK_DATA_ROOT"), reason="requires pinned benchmark cache and grader runtimes")
+@pytest.mark.parametrize("dataset", [
+    "mmlu", "gsm8k", "masbench-reasoning", "masbench-scheduling", "hiddenbench-hidden", "hiddenbench-full",
+    "natural-plan-meeting", "medxpertqa-text", "travelplanner-sole", "math500", "mbpp-plus", "humaneval-plus",
+])
+def test_release_through_native_runner(monkeypatch, tmp_path, local_endpoint, replies, dataset):
+    from las_mbpp.benchmarks import load_tasks
+
+    task, = load_tasks(dataset, "test", limit=1, task_ids=None, native_loader=None)
+    private = task["private"]
+    options = []
+    if dataset.startswith("hiddenbench"):
+        answer = private
+        options = ["--vote_mode", "strict"]
+    elif dataset.endswith("-plus"):
+        answer = private["prompt"] + private["canonical_solution"]
+    elif dataset == "natural-plan-meeting":
+        answer = " ".join(private["golden_plan"])
+    elif dataset == "masbench-scheduling":
+        start = private["solutions"][0][0] * 10
+        hour, minute = divmod(start % 1440, 60)
+        end_hour, end_minute = divmod(start % 1440 + 20, 60)
+        answer = f"Day {start // 1440 + 1} {hour:02}:{minute:02}-{end_hour:02}:{end_minute:02}"
+    elif dataset == "travelplanner-sole":
+        answer = "[]"
+    elif dataset in ("mmlu", "medxpertqa-text"):
+        answer = private["label"]
+    else:
+        answer = private
+        if dataset == "math500":
+            options = ["--math_grader", "prm800k"]
+    replies["content"] = lambda req: '{"selected_agent":"A"}' if "strict JSON" in req["messages"][0]["content"] else answer
+    args = ("--dataset", dataset, "--output_dir", tmp_path, *options)
+    launch(monkeypatch, "configs/mbpp_local_baseline.yaml", *args)
+    run, = (tmp_path / dataset).iterdir()
+    results = json.loads((run / "experiment.json").read_text())
+    row, = results["tasks"]
+    assert row["grade"]["correct"] is (dataset != "travelplanner-sole")
+    assert results["summary"]["benchmark_scores"]["denominator"] == 1
+    assert results["summary"]["benchmark_scores"]["complete_score"] == int(dataset != "travelplanner-sole")
+    assert row["item"]["task_id"] == task["task_id"]
+    assert row["execution"]["allocated_workers"] == len(task.get("agents", "ABC"))
+    if "facts" in task:
+        for fact in task["facts"]:
+            assert fact not in json.dumps(row, ensure_ascii=False)
+    before = len(local_endpoint)
+    journal = run / "experiment.tasks.jsonl"
+    original = journal.read_bytes()
+    launch(monkeypatch, "configs/mbpp_local_baseline.yaml", *args, "--resume", run.name)
+    assert len(local_endpoint) == before and journal.read_bytes() == original
+
+
+def test_aliases_retry_identity_and_redirect(monkeypatch, tmp_path, local_endpoint, replies):
+    import las_mbpp.local_models as models
+
+    path = tmp_path / "workers.json"
+    url = os.environ["GPT_OSS_20B_BASE_URL"]
+    qwen = "Qwen/Qwen3.5-35B-A3B-FP8"
+    path.write_text(json.dumps({"A": dict(model=qwen, base_url=url), "glm-5": dict(model=MODEL, base_url=url)}))
+    monkeypatch.setenv("LAS_WORKERS", str(path))
+    client = LocalChatClient(max_tokens=77, temperature=0)
+    waits = []
+    monkeypatch.setattr(models.time, "sleep", waits.append)
+    replies["statuses"] = [503, 429, 200]
+    result = client.call(model="a", system_prompt="", user_prompt="prompt")
+    assert waits == [1, 2] and result["attempts"] == 3 and result["ok"]
+    _, key, request = local_endpoint[-1]
+    assert key is None and request["model"] == qwen and request["enable_thinking"] is False
+    assert request["max_tokens"] == 77
+    client.probe("glm-5")
+    assert local_endpoint[-1][2]["model"] == MODEL and "thinking" not in local_endpoint[-1][2]
+    replies["statuses"] = [302]
+    result = client.call(model="A", system_prompt="", user_prompt="prompt")
+    assert result["http_status"] == 302 and not result["ok"] and len(local_endpoint) == 5
+    for identity in ("another-model", None):
+        replies["identity"] = identity
+        with pytest.raises(BindingError):
+            client.probe("A")
+    assert len(local_endpoint) == 7
+    message = {"content": "", "reasoning": "A"}
+    assert reply_text(message)[0] == "A" and not reply_text(message, final_only=True)[0]
+    mixed = {"content": [{"type": "reasoning", "text": "B"}, {"type": "text", "text": "A"}]}
+    assert reply_text(mixed, final_only=True)[0] == "A"
+
+
+def test_validate_whole_map_and_mode(monkeypatch, tmp_path):
+    path = tmp_path / "bindings.json"
+    monkeypatch.setenv("LAS_WORKERS", str(path))
+    good = {"base_url": "http://127.0.0.1:8123/v1"}
+    for bad in ("https://8.8.8.8", "http://localhost", "http://user@127.0.0.1", "http://127.0.0.1:99999",
+                "http://127.0.0.1?", "http://127.0.0.1#key", "http://127.0.0.1:0"):
+        path.write_text(json.dumps({"a": good, "b": {"base_url": bad}}))
+        with pytest.raises(BindingError):
+            bindings()
+    for data in (json.dumps({"a": good, "A": good}), '{"a": {}, "a": {}}'):
+        path.write_text(data)
+        with pytest.raises(ValueError):
+            bindings()
+    monkeypatch.delenv("WORKER_FIXTURE_TOKEN", raising=False)
+    path.write_text(json.dumps({"a": {**good, "api_key_env": "WORKER_FIXTURE_TOKEN"}}))
+    with pytest.raises(BindingError):
+        bindings()
+    monkeypatch.setenv("LAS_WORKER_MODE", "hosted")
+    monkeypatch.setenv("WORKER_FIXTURE_TOKEN", "do-not-log")
+    with pytest.raises(BindingError):
+        bindings()
+    path.write_text(json.dumps({"a": dict(api_key_env="WORKER_FIXTURE_TOKEN", base_url="https://example.org/v1")}))
+    assert "do-not-log" not in json.dumps(bindings()["a"].manifest())
+    monkeypatch.setenv("LAS_LOCAL_ONLY", "1")
+    with pytest.raises(BindingError):
+        bindings()
+
+
+@pytest.mark.parametrize(("first", "second", "expected", "count"), [
+    ("bad", "5", "correct", 2), ("bad", "bad", "invalid", 2), ("4", "5", "incorrect", 1),
+])
+def test_public_format_retry(monkeypatch, tmp_path, local_endpoint, replies, first, second, expected, count):
+    from las_mbpp.benchmarks import task_row
+    from las_mbpp.workflows import submission
+
+    task = task_row("question", "Add two and three.", "5.000000000000", dataset="gsm8k", split="test")
+    monkeypatch.setattr(submission, "load_tasks", lambda *a, **k: [task])
+    replies["content"] = lambda req: first if len(local_endpoint) <= 10 else second
+    launch(monkeypatch, "configs/mbpp_local_baseline.yaml", "--dataset", "gsm8k", "--output_dir", tmp_path,
+           "--format_retries", 1)
+    run, = (tmp_path / "gsm8k").iterdir()
+    record, = journal_rows(run / "experiment.tasks.jsonl")
+    assert len(record["output_attempts"]) == count and len(local_endpoint) == 10 * count
+    assert record["summary"]["outcome"] == expected
+    assert task["private"] not in json.dumps(local_endpoint)
+    assert task["private"] not in json.dumps(record)
+    assert record["summary"]["total_tokens"] == 50 * count
+    assert {call["output_attempt"] for call in record["calls"]} == set(range(1, count + 1))
+
+
+def test_deferred_grade_timeout_and_signature(monkeypatch, tmp_path, local_endpoint, replies):
+    from las_mbpp import scoring
+    from las_mbpp.benchmarks import task_row
+    from las_mbpp.workflows import submission
+
+    task = task_row("id", "Choose one.", {"label": "B"}, dataset="medxpertqa-text", split="test", options="AB")
+    monkeypatch.setattr(submission, "load_tasks", lambda *a, **k: [task])
+    replies["content"] = lambda req: "B"
+    args = ("configs/mbpp_local_baseline.yaml", "--dataset", task["dataset"], "--output_dir", tmp_path)
+
+    def timeout(*a):
+        raise TimeoutError
+
+    with monkeypatch.context() as m:
+        m.setattr(scoring, "grade", timeout)
+        with pytest.raises(RuntimeError, match="Resume"):
+            launch(m, *args)
+    run, = (tmp_path / task["dataset"]).iterdir()
+    result = json.loads((run / "experiment.json").read_text())
+    assert result["summary"]["benchmark_scores"]["complete_score"] is None
+    assert result["tasks"][0]["summary"]["outcome"] == "evaluation_error"
+    launch(monkeypatch, *args, "--resume", run.name)
+    source = run / "experiment.tasks.jsonl"
+    original = source.read_bytes()
+    launch(monkeypatch, *args, "--resume", run.name, "--grade_only")
+    replay = json.loads((run / "experiment.replay.json").read_text())
+    assert replay["metrics"]["complete_score"] == 1 and source.read_bytes() == original
+    grade, = journal_rows(run / "experiment.grades.jsonl")
+    assert grade["score"]["correct"] and len(local_endpoint) == 10
+    with monkeypatch.context() as m:
+        m.setattr(scoring, "grade", timeout)
+        with pytest.raises(RuntimeError, match="Unresolved evaluation"):
+            launch(m, *args, "--resume", run.name, "--grade_only")
+        failed = json.loads((run / "experiment.replay.json").read_text())
+        assert failed["metrics"]["complete_score"] is None
+        assert failed["grades"][0]["grade"]["evaluation_error"] == "grader_timeout"
+    modified = json.loads(original)
+    modified["task_id"] = "foreign"
+    source.write_text(json.dumps(modified) + "\n")
+    with pytest.raises(ValueError, match="prediction identity"):
+        launch(monkeypatch, *args, "--resume", run.name, "--grade_only")
+    modified = json.loads(original)
+    modified["summary"]["final_code"] = "A"
+    source.write_text(json.dumps(modified) + "\n")
+    with pytest.raises(ValueError, match="attempt history"):
+        launch(monkeypatch, *args, "--resume", run.name, "--grade_only")
+    source.write_bytes(b"")
+    launch(monkeypatch, *args, "--resume", run.name, "--grade_only")
+    partial = json.loads((run / "experiment.replay.json").read_text())
+    saved = [json.loads(path.read_text()) for path in run.glob("experiment.replay.*.json")]
+    assert len(saved) == 2 and replay in saved and failed in saved
+    assert partial["submitted"] == 0 and partial["graded"] == 1
+    assert partial["metrics"]["answer_key_accuracy"] == 0 and partial["metrics"]["complete_score"] is None
+    source.write_bytes(original)
+    path = run / "experiment.tasks.jsonl"
+    path.write_text(path.read_text().replace('"Choose one."', '"Changed question."'))
+    with pytest.raises(ValueError, match="Stale"):
+        launch(monkeypatch, *args, "--resume", run.name)
+    assert len(local_endpoint) == 10
+
+
+def test_failed_invocation_never_regenerates(monkeypatch, tmp_path, local_endpoint, replies):
+    from las_mbpp.benchmarks import task_row
+    from las_mbpp.workflows import submission
+
+    task = task_row("question", "Add two and three.", "5", dataset="gsm8k", split="test")
+    monkeypatch.setattr(submission, "load_tasks", lambda *a, **k: [task])
+    replies.update(content=lambda req: "invalid", statuses=[400])
+    launch(monkeypatch, "configs/mbpp_local_baseline.yaml", "--dataset", "gsm8k", "--output_dir", tmp_path,
+           "--format_retries", 1)
+    run, = (tmp_path / "gsm8k").iterdir()
+    row, = journal_rows(run / "experiment.tasks.jsonl")
+    assert len(local_endpoint) == 10 and len(row["output_attempts"]) == 1
+    assert row["summary"]["outcome"] == "execution_error" and row["grade"]["correct"] is None
+    assert json.loads((run / "experiment.json").read_text())["summary"]["accuracy"] is None
+
+
+def test_private_test_failure_does_not_return_hidden_assertions():
+    task = {"function_name": "increment", "tests": [], "evaluation_tests": ["assert increment(13791) == 13792"]}
+    grade = mbpp_baseline.evaluate_code(task, "def increment(x): return 0", timeout_sec=10)
+    assert not grade["passed_all"] and grade["feedback_text"] == "Private checks failed."
+    assert "13791" not in json.dumps(grade)
+
+
+def test_baseline_and_routed_channels_and_options(local_endpoint, replies):
+    from las_mbpp.local_models import LocalModel
+
+    url = os.environ["GPT_OSS_20B_BASE_URL"]
+    registry = {key: LocalModel(None, key, base_url=url) for key in ("org/qwen", "o1-mini")}
+    replies["message"] = {"content": "", "reasoning": "B"}
+    for baseline in (False, True):
+        client = LocalChatClient(max_tokens=77, temperature=0.2, registry=registry, baseline=baseline)
+        result = client.call(model="org/qwen", system_prompt="", user_prompt="question")
+        assert result["ok"] is not baseline and result["output_text"] == ("" if baseline else "B")
+        assert ("enable_thinking" in local_endpoint[-1][2]) is not baseline
+        client.call(model="o1-mini", system_prompt="", user_prompt="question")
+        request = local_endpoint[-1][2]
+        assert ("temperature" in request) is baseline
+        assert request["max_tokens" if baseline else "max_completion_tokens"] == 77
+        vote = client.call(model="org/qwen", system_prompt="", user_prompt="question", ballot="prior")
+        assert not vote["output_text"] and vote["ok"]
+        assert local_endpoint[-1][2]["messages"][-2] == {"role": "assistant", "content": "prior"}
+    replies["finish"] = ["bad"]
+    result = client.call(model="org/qwen", system_prompt="", user_prompt="question")
+    assert result["failure_category"] == "malformed_response" and result["finish_reason"] is None
+
+
+@pytest.mark.parametrize(("phase", "mode", "correct"), [
+    ("pre", "strict", True), ("post", "strict", False), ("post", "measure", True),
+])
+def test_vote_error_is_separate_from_worker_failure(monkeypatch, tmp_path, local_endpoint, replies, phase, mode, correct):
+    from las_mbpp.benchmarks import task_row
+    from las_mbpp.workflows import submission
+
+    task = task_row("case", "Choose A or B.", "A", dataset="hiddenbench-hidden", split="test",
+                    agents=list("ABC"), facts=["secretZ1", "secretZ2", "secretZ3"], options="AB", vote_mode=mode)
+    monkeypatch.setattr(submission, "load_tasks", lambda *a, **k: [task])
+    replies.update(content=lambda req: "A", statuses=[200] * (13 if phase == "post" else 0) + [400])
+    launch(monkeypatch, "configs/mbpp_local_baseline.yaml", "--dataset", task["dataset"], "--output_dir", tmp_path,
+           "--format_retries", 1, "--vote_mode", mode)
+    run, = (tmp_path / task["dataset"]).iterdir()
+    record, = journal_rows(run / "experiment.tasks.jsonl")
+    assert len(local_endpoint) == 16
+    assert record["grade"]["correct"] is correct
+    assert record["grade"]["vote_outcomes"][phase]["invalid"] == 1
+    assert record["grade"]["coordinator_correct"]
+    assert record["output_attempts"][0]["output_format_error"] is None
+    assert record["output_attempts"][0]["vote_errors"] == 1
+
+
+def test_replay_compares_hidden_profiles_without_inference(monkeypatch, tmp_path, local_endpoint, replies):
+    from las_mbpp.benchmarks import task_row
+    from las_mbpp.workflows import submission
+
+    def fixture(dataset, *a, **kwargs):
+        return [task_row("case", "Choose.", "A", dataset=dataset, split="test", release_hash="pinned",
+                         agents=list("ABC"), facts=["first-canary", "second-canary", "third-canary"],
+                         options="AB", vote_mode=kwargs["vote_mode"])]
+
+    monkeypatch.setattr(submission, "load_tasks", fixture)
+    other = []
+    for dataset, answer in (("hiddenbench-hidden", "B"), ("hiddenbench-full", "A")):
+        replies["content"] = lambda req, label=answer: label
+        args = ("configs/mbpp_local_baseline.yaml", "--output_dir", tmp_path, "--dataset", dataset, "--vote_mode", "measure")
+        launch(monkeypatch, *args)
+        run, = (tmp_path / dataset).iterdir()
+        count = len(local_endpoint)
+        launch(monkeypatch, *args, "--resume", run.name, "--grade_only", *other)
+        assert len(local_endpoint) == count
+        other = ["--compare_profile", run / "experiment.replay.json"]
+    result = json.loads(other[1].read_text())
+    assert result["comparison"]["mean_difference"] == result["comparison"]["measured_pairs"] == 1
+
+
+@pytest.mark.parametrize(("method", "denominator"), [("prm800k", 2), ("math-verify", 1)])
+def test_replay_math_population(monkeypatch, tmp_path, local_endpoint, replies, method, denominator):
+    from las_mbpp import scoring
+    from las_mbpp.benchmarks import task_row
+    from las_mbpp.workflows import submission
+
+    tasks = [task_row(i, "Compute one plus one.", "2", dataset="math500", split="test",
+                      checker="pinned" if method == "prm800k" else None) for i in (1, 2)]
+    monkeypatch.setattr(submission, "load_tasks", lambda *a, **k: tasks)
+    monkeypatch.setattr(submission, "subprocess_grade", lambda *a: True)
+    monkeypatch.setattr(scoring, "subprocess_grade", lambda kind, checker, gold, answer: gold == answer)
+    replies["content"] = lambda req: "2"
+    args = ("configs/mbpp_local_baseline.yaml", "--dataset", "math500", "--math_grader", method,
+            "--output_dir", tmp_path, "--limit_per_split", 2)
+    launch(monkeypatch, *args)
+    run, = (tmp_path / "math500").iterdir()
+    journal = run / "experiment.tasks.jsonl"
+    first = journal.read_bytes().splitlines(keepends=True)[0]
+    journal.write_bytes(first)
+    count = len(local_endpoint)
+    launch(monkeypatch, *args, "--resume", run.name, "--grade_only")
+    replay = json.loads((run / "experiment.replay.json").read_text())
+    assert replay["graded"] == denominator and replay["metrics"]["complete_score"] is None
+    assert replay["metrics"][replay["metrics"]["primary_metric"]] == 1 / denominator
+    assert journal.read_bytes() == first and len(local_endpoint) == count
+    path = run / "run_config.json"
+    saved = json.loads(path.read_text())
+    saved["settings"]["math_grader"] = "other"
+    path.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="math grader"):
+        launch(monkeypatch, *args, "--resume", run.name, "--grade_only")
