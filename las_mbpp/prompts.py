@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Dict, List
 
-from las_mbpp.telemetry import observe
+from las_mbpp.telemetry import event, observe
 
 
 CODING_SYSTEM_PROMPT = (
@@ -16,6 +16,30 @@ CONSENSUS_SYSTEM_PROMPT = (
     "You are a senior code reviewer selecting the strongest candidate implementation.\n"
     "Return strict JSON only."
 )
+
+
+def worker_system(task):
+    if "dataset" not in task or "evalplus" in task:
+        return CODING_SYSTEM_PROMPT
+    return "Solve the task using the available evidence. Follow its exact output instructions."
+
+
+def consensus_system(task):
+    if "dataset" not in task or "evalplus" in task:
+        return CONSENSUS_SYSTEM_PROMPT
+    return "Select the strongest candidate response. Return strict JSON only."
+
+
+def evidence(task, agent, round_index):
+    if "facts" not in task:
+        return ""
+    agents, facts = task["agents"], task["facts"]
+    if len(agents) != len(facts) or len(set(agents)) != len(agents):
+        raise ValueError("Expected one unique worker per evidence holder")
+    indices = list(range(len(facts))) if task["dataset"] == "hiddenbench-full" else [agents.index(agent)]
+    event("worker_access", agent=agent, round_index=round_index, fact_indices=indices)
+    prefix = "- " if round_index else ""
+    return "\n\nYour assigned evidence:\n" + "\n".join(prefix + facts[i] for i in indices)
 
 
 def format_tests_for_prompt(tests: List[str], limit: int = 5) -> str:
@@ -39,7 +63,10 @@ def build_debate_initial_prompt(
     tests_preview_limit: int = 5,
     include_official_test_examples: bool = True,
     benchmark_name: str = "MBPP",
+    benchmark: dict | None = None,
 ) -> str:
+    if benchmark is not None:
+        return f"You are Debate Agent {agent_name}.\n\n{task_description}" + evidence(benchmark, agent_name, 1)
     tests_block = ""
     if include_official_test_examples:
         tests_text = format_tests_for_prompt(tests, limit=tests_preview_limit)
@@ -67,7 +94,13 @@ def build_debate_revision_prompt(
     peer_codes: Dict[str, str],
     tests_preview_limit: int = 5,
     include_official_test_examples: bool = True,
+    benchmark: dict | None = None,
 ) -> str:
+    if benchmark is not None:
+        peers = "\n\n".join(f"Agent {agent}:\n{answer}" for agent, answer in peer_codes.items())
+        return (f"You are Debate Agent {agent_name}. Revise your answer after comparing peer responses.\n\n"
+                f"{task_description}\n\nYour previous answer:\n{own_code}\n\n{peers}"
+                + evidence(benchmark, agent_name, 2))
     tests_block = ""
     if include_official_test_examples:
         tests_text = format_tests_for_prompt(tests, limit=tests_preview_limit)
@@ -101,7 +134,12 @@ def build_consensus_prompt(
     candidate_codes: Dict[str, str],
     tests_preview_limit: int = 5,
     include_official_test_examples: bool = True,
+    benchmark: dict | None = None,
 ) -> str:
+    if benchmark is not None:
+        candidates = "\n\n".join(f"Candidate {k}:\n{v}" for k, v in candidate_codes.items())
+        return (f"{task_description}\n\n{candidates}\n\nSelect the best candidate. Return only JSON of the form "
+                '{"selected_agent": "' + "|".join(candidate_codes) + '", "reason": "short reason"}')
     tests_block = ""
     if include_official_test_examples:
         tests_text = format_tests_for_prompt(tests, limit=tests_preview_limit)
@@ -130,7 +168,10 @@ def build_reflection_prompt(
     function_stub: str,
     function_name_from_tests: str,
     selected_code: str,
+    benchmark: dict | None = None,
 ) -> str:
+    if benchmark is not None:
+        return f"Reflect on the selected answer and improve it if needed.\n\n{task_description}\n\nSelected answer:\n{selected_code}"
     return (
         "Reflect on the selected code and improve it if needed.\n"
         f"Required function name from official tests: {function_name_from_tests}\n\n"
@@ -152,7 +193,10 @@ def build_verification_prompt(
     tests: List[str],
     tests_preview_limit: int = 5,
     include_official_test_examples: bool = True,
+    benchmark: dict | None = None,
 ) -> str:
+    if benchmark is not None:
+        return f"Check the answer for errors and revise it if needed.\n\n{task_description}\n\nAnswer:\n{reflected_code}"
     tests_block = ""
     if include_official_test_examples:
         tests_text = format_tests_for_prompt(tests, limit=tests_preview_limit)
@@ -180,7 +224,11 @@ def build_error_correction_prompt(
     test_feedback: str,
     tests: List[str],
     tests_preview_limit: int = 5,
+    benchmark: dict | None = None,
 ) -> str:
+    if benchmark is not None:
+        return (f"Return the final answer, correcting any errors.\n\n{task_description}\n\n"
+                f"Previous answer:\n{verified_code}\n\nPublic format check:\n{test_feedback}")
     tests_text = format_tests_for_prompt(tests, limit=tests_preview_limit)
     return (
         "The verified code was tested. And might have passed or failed.\n"

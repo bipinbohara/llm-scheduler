@@ -7,13 +7,13 @@ import math
 import re
 from collections import Counter, defaultdict
 from datetime import datetime
-from statistics import fmean, pstdev
+from statistics import fmean, pstdev, stdev
 
 import pandas as pd
 
 
 def distribution(values):
-    values = sorted(value for value in values if isinstance(value, (int, float)) and math.isfinite(value))
+    values = sorted(value for value in values if type(value) in (int, float) and math.isfinite(value))
     if not values:
         return {"count": 0, **dict.fromkeys(("sum", "mean", "std", "min", "max", "p50", "p90", "p95", "p99"))}
 
@@ -30,25 +30,72 @@ def distribution(values):
 
 
 def coverage(calls, field, getter):
-    values = [value for call in calls if (value := getter(call)) is not None]
+    values = [value for call in calls if type(value := getter(call)) in (int, float) and math.isfinite(value) and value >= 0]
     return {field: sum(values) if values else None, f"{field}_covered_calls": len(values)}
 
 
 def call_metrics(calls):
+    attempts = []
+    for call in calls:
+        sends = call.get("http_attempts") or [{}]
+        for index, send in enumerate(sends):
+            fields = send.get("attributes", {})
+            # An SDK reply represents its last request only. Never apply that usage to a failed retry.
+            fallback = call.get("provider_usage") if index == len(sends) - 1 else None
+            attempts.append(fields.get("provider_usage", fallback) or {})
+    usage = {}
+    for field in ("input_tokens", "output_tokens", "total_tokens"):
+        counts = [attempt.get(field) for attempt in attempts]
+        known = [value for value in counts if type(value) is int and value >= 0]
+        usage[f"known_{field}"] = sum(known) if known or not attempts else None
+        usage[f"known_{field}_covered_attempts"] = len(known)
+        usage[f"known_{field}_covered_calls"] = sum(
+            type(value := (c.get("provider_usage") or {}).get(field)) is int and value >= 0 for c in calls
+        )
+        usage[f"missing_{field}_attempts"] = len(attempts) - len(known)
+        usage[f"measured_{field}"] = sum(known) if len(attempts) == len(known) else None
+    complete = (usage["measured_input_tokens"], usage["measured_output_tokens"])
     return {
+        **usage, "measured_total_tokens": sum(complete) if None not in complete else None,
+        "provider_retry_seconds": sum(sum(c.get("retry_waits", [])) for c in calls),
         "logical_calls": len(calls), "failed_calls": sum(call.get("ok") is False for call in calls),
         "http_attempts": sum(len(call.get("http_attempts", [])) for call in calls),
+        "http_status_counts": dict(Counter(
+            str(send.get("attributes", {}).get("status_code", "unavailable"))
+            for call in calls for send in call.get("http_attempts", [])
+        )),
         "http_covered_calls": sum(bool(call.get("http_attempts")) for call in calls),
         "http_retries": sum(max(0, len(call.get("http_attempts", [])) - 1) for call in calls),
         "finish_reason_covered_calls": sum(bool(call.get("finish_reason")) for call in calls),
         "finish_reasons": dict(Counter(call["finish_reason"] for call in calls if call.get("finish_reason"))),
         "failure_categories": dict(Counter(call["failure_category"] for call in calls if call.get("failure_category"))),
         **coverage(calls, "known_api_fees", lambda call: call.get("api_fee")),
-        **coverage(calls, "known_total_tokens", lambda call: (call.get("provider_usage") or {}).get("total_tokens")),
-        **coverage(calls, "known_input_tokens", lambda call: (call.get("provider_usage") or {}).get("input_tokens")),
-        **coverage(calls, "known_output_tokens", lambda call: (call.get("provider_usage") or {}).get("output_tokens")),
         "call_seconds": distribution(call.get("wall_sec") for call in calls),
     }
+
+
+def uncommitted_work(events, committed):
+    """Recover interrupted calls by ID without counting completed task events a second time."""
+    attempts, calls, sends = set(), {}, {}
+    for row in events:
+        task = row.get("task_attempt")
+        if not task or task in committed:
+            continue
+        attempts.add(task)
+        event = row["event"]
+        if event in {"llm_call_started", "llm_call"}:
+            calls[row["call_id"]] = dict(row["call"])
+        elif event == "provider_retry" and row.get("call_id") in calls:
+            call = calls[row["call_id"]]
+            call["retry_waits"] = [*call.get("retry_waits", []), row["seconds"]]
+        elif event == "http_result" or (event in {"span_started", "span_finished"} and row["kind"] == "http_attempt"):
+            fields = row if event == "http_result" else row["attributes"]
+            sends.setdefault(fields["call_id"], {})[fields["attempt_id"]] = {"attributes": fields}
+    for key, call in calls.items():
+        if not call.get("http_attempts") and key in sends:
+            call["http_attempts"] = list(sends[key].values())
+    return {"task_attempts": len(attempts), "unfinished_calls": sum("ok" not in c for c in calls.values()),
+            **call_metrics(list(calls.values()))}
 
 
 def summarize(records, planned):
@@ -57,7 +104,7 @@ def summarize(records, planned):
     by_model, by_role, by_function = defaultdict(list), defaultdict(list), defaultdict(list)
     for task in records:
         for call in task["calls"]:
-            by_model[call["request"]["model"]].append((task, call))
+            by_model[call.get("reported_model") or call.get("served_model") or call["request"]["model"]].append((task, call))
             by_role[call.get("agent_name") or call.get("attribution") or "unattributed"].append((task, call))
         for span in task.get("spans", []):
             by_function[span["name"]].append(span)
@@ -68,18 +115,22 @@ def summarize(records, planned):
             used = {(task["item"]["split"], task["item"]["task_id"]): task for task, _ in pairs}
             output[name] = {
                 "tasks_used": len(used),
-                "tasks_correct_when_used": sum(task["summary"]["final_is_correct"] for task in used.values()),
+                "tasks_correct_when_used": sum(task["summary"]["final_is_correct"] is True for task in used.values()),
                 **call_metrics([call for _, call in pairs]),
             }
         return output
 
-    correct = sum(row["final_is_correct"] for row in samples)
+    correct = sum(row["final_is_correct"] is True for row in samples)
+    scored = sum(type(row["final_is_correct"]) is bool for row in samples)
     sample_times = distribution(row.get("sample_wall_seconds", row.get("task_wall_sec")) for row in samples)
     summary = {
         "planned_tasks": planned, "completed_tasks": len(samples), "correct_tasks": correct,
-        "failed_tasks": len(samples) - correct, "outcomes": dict(Counter(row["outcome"] for row in samples)),
+        "failed_tasks": scored - correct, "outcomes": dict(Counter(row["outcome"] for row in samples)),
         "invalid_tasks": sum(row["outcome"] == "invalid" for row in samples),
-        "accuracy": correct / len(samples) if samples else None,
+        "accuracy": correct / scored if scored else None,
+        "scored_tasks": scored, "score_coverage": scored / planned if planned else None,
+        "accuracy_over_submitted": (correct / len(samples) if scored and not any(
+            row["outcome"] in ("evaluation_error", "pending") for row in samples) else None),
         "sample_coverage": len(samples) / planned if planned else None,
         "observed_samples_per_second": sample_times["count"] / sample_times["sum"] if sample_times["sum"] else None,
         "extraction_status": dict(Counter(row.get("extraction_status", "unknown") for row in samples)),
@@ -107,12 +158,125 @@ def summarize(records, planned):
             ),
         },
     }
-    if any("evalplus_base_correct" in row for row in samples):
-        summary["benchmark_scores"] = {
-            "base_pass_at_1": sum(row.get("evalplus_base_correct", False) for row in samples) / len(samples),
-            "plus_pass_at_1": sum(row.get("evalplus_plus_correct", False) for row in samples) / len(samples),
-        }
+    if records and "output_attempts" in records[0]:
+        summary["benchmark_scores"] = benchmark_metrics(records, planned)
     return summary
+
+
+def benchmark_metrics(records, planned):
+    dataset = records[0]["summary"]["dataset"]
+    grades = [r["grade"] for r in records]
+    n = len(grades)
+    ready = all(type(g.get("correct")) is bool for g in grades)
+    valid = [g for g in grades if g.get("valid_answer")]
+    retries = [r["summary"].get("format_retries", 0) for r in records]
+    result = {"denominator": n, "planned": planned, "valid": len(valid),
+              "completion_rate": len(valid) / n if ready else None, "format_retries": sum(retries),
+              "unresolved": sum(g.get("correct") is None for g in grades)}
+
+    def mean(key):
+        return fmean(g[key] for g in grades) if ready else None
+
+    key = {"mmlu": "generated_choice_accuracy", "gsm8k": "exact_decimal_accuracy",
+           "masbench-reasoning": "all_task_f1", "masbench-scheduling": "reference_slot_success",
+           "natural-plan-meeting": "strict_valid_plan_rate", "medxpertqa-text": "answer_key_accuracy",
+           "travelplanner-sole": "final_pass_rate", "mbpp-plus": "plus_pass_at_1",
+           "humaneval-plus": "plus_pass_at_1"}.get(dataset)
+    if dataset == "math500":
+        key = "prm800k_accuracy" if records[0]["summary"]["grader_method"] == "prm800k" else "math_verify_accuracy"
+    if dataset.startswith("hiddenbench"):
+        key = "coordinator_accuracy"
+        if records[0]["summary"].get("vote_mode") == "strict":
+            key = "post_strict_majority_accuracy" if dataset.endswith("hidden") else "full_information_strict_majority"
+    score = "f1" if dataset == "masbench-reasoning" else "correct"
+    result[key] = mean(score)
+    result["primary_metric"] = key
+    complete = n == planned and all(row.get("method_status", "submitted") == "submitted" for row in records)
+    result["complete_score"] = result[key] if complete else None
+    if not ready:
+        return result
+    result["first_score"] = sum(g[score] for g, count in zip(grades, retries, strict=True) if not count) / n
+    result["first_accuracy"] = sum(g["correct"] for g, count in zip(grades, retries, strict=True) if not count) / n
+    result["first_completion"] = sum(g["valid_answer"] for g, count in zip(grades, retries, strict=True) if not count) / n
+    if dataset in ("mmlu", "medxpertqa-text"):
+        group = "subject" if dataset == "mmlu" else "question_type"
+        buckets = defaultdict(list)
+        for g in grades:
+            buckets[g.get(group) or "unknown"].append(g)
+        result["by_" + group] = {
+            name: {"count": len(rows), "valid": sum(g["valid_answer"] for g in rows),
+                   "correct": sum(g["correct"] for g in rows), "accuracy": fmean(g["correct"] for g in rows)}
+            for name, rows in buckets.items()
+        }
+        if dataset == "mmlu":
+            result["macro_accuracy"] = fmean(item["accuracy"] for item in result["by_subject"].values())
+    elif dataset.endswith("-plus"):
+        result["base_pass_at_1"] = mean("evalplus_base_correct")
+        for name in ("base", "plus"):
+            result[name + "_statuses"] = dict(Counter(g["suites"][name]["status"] for g in grades))
+    elif dataset == "masbench-reasoning":
+        result.update(answered_f1=fmean(g["f1"] for g in valid) if valid else None, exact_match=mean("correct"))
+    elif dataset == "masbench-scheduling":
+        result.update(reference_match=mean("reference_slot_correct"), feasibility=mean("calendar_feasible"))
+    elif dataset == "natural-plan-meeting":
+        result.update(released_count_match=mean("released_count_match"),
+                      above_reference=sum(g["exceeds_reference"] for g in grades))
+    elif dataset == "travelplanner-sole":
+        result["delivery_rate"] = mean("delivered")
+        checks = {}
+        for name in grades[0]["constraints"]:
+            rows = [g["constraints"][name] for g in grades if g["constraints"][name]["applicable"]]
+            checked = sum(r["checked"] for r in rows)
+            passed = sum(r["passed"] is True for r in rows)
+            checks[name] = dict(applicable=len(rows), evaluated=checked, passed=passed, failed=checked - passed,
+                                not_checked=len(rows) - checked, pass_rate=passed / checked if checked else None)
+        result["constraints"] = checks
+    elif dataset.startswith("hiddenbench") and grades[0]["vote_outcomes"]:
+        result["coordinator_accuracy"] = mean("coordinator_correct")
+        for phase in ("pre", "post"):
+            votes = [g["vote_outcomes"][phase] for g in grades]
+            scores = [v["fraction"] for v in votes]
+            result[phase] = dict(mean=fmean(scores), pooled=sum(v["correct_votes"] for v in votes) /
+                                 sum(v["required"] for v in votes), valid=fmean(v["valid_fraction"] for v in votes),
+                                 sem=stdev(scores) / math.sqrt(n) if n > 1 else None,
+                                 strict_majority=fmean(v["strict_majority"] for v in votes),
+                                 timeouts=sum(v["timeouts"] for v in votes),
+                                 invocation_errors=sum(v["invocation_errors"] for v in votes),
+                                 ties=sum(v["tie"] for v in votes))
+        result["improvement"] = result["post"]["mean"] - result["pre"]["mean"]
+    return result
+
+
+def compare_profiles(first, second):
+    """Compare Full pre-votes with Hidden post-votes for common, measured scenarios only."""
+    profiles = {row["dataset"]: row for row in (first, second)}
+    if (profiles.keys() != {"hiddenbench-hidden", "hiddenbench-full"}
+            or not first.get("release_hash") or first["release_hash"] != second.get("release_hash")):
+        raise ValueError("Expected opposite HiddenBench profiles from the same release")
+
+    def observations(profile, phase):
+        values = {}
+        for row in profiles[profile]["grades"]:
+            key = row["item"]["task_id"]
+            if type(key) not in (str, int) or key in values:
+                raise ValueError("Duplicate or invalid scenario ID")
+            phase_result = row["grade"].get("vote_outcomes", {}).get(phase, {})
+            value = phase_result.get("fraction")
+            if value is not None and (type(value) not in (float, int) or not 0 <= value <= 1):
+                raise ValueError("Invalid vote fraction")
+            values[key] = value if row["submitted"] else None
+        return values
+
+    hidden = observations("hiddenbench-hidden", "post")
+    full = observations("hiddenbench-full", "pre")
+    pairs = []
+    for key, post in hidden.items():
+        if key in full:
+            pre = full[key]
+            gap = pre - post if post is not None and pre is not None else None
+            pairs.append({"task_id": key, "hidden_post": post, "full_pre": pre, "difference": gap})
+    measured = [pair["difference"] for pair in pairs if pair["difference"] is not None]
+    return {"pairs": pairs, "measured_pairs": len(measured), "mean_difference": fmean(measured) if measured else None}
 
 
 def chrome_trace(spans, **metadata):
@@ -168,7 +332,7 @@ def workbook(path, report):
             **keys, **task["summary"], "query": task["task_description"], "reference_answer": task.get("reference_answer"),
             "raw_response": task.get("raw_response"), "extracted_answer": task["summary"]["final_code"],
         })
-        names = sorted(set(task["execution"]["observed_nodes"]) | {f"debate_agent_{name}" for name in "ABC"})
+        names = sorted(set(task["execution"]["observed_nodes"]) | {f"debate_agent_{name}" for name in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[:task["execution"]["allocated_workers"]]})
         for agent in names:
             assigned_calls = [call for call in task["calls"] if call.get("agent_name") == agent]
             model = task["execution"]["observed_nodes"].get(agent)

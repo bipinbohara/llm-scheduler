@@ -156,3 +156,26 @@ def test_grader_child_does_not_hold_the_experiment_lock(tmp_path):
         release.set()
         if child.pid:
             child.join(8)
+
+
+def test_recover_incomplete_call_without_double_counting_attempts():
+    from las_mbpp.experiment_report import uncommitted_work
+
+    first = dict(call_id="call1", attempt_id="1", status_code=503)
+    second = dict(call_id="call1", attempt_id="2", status_code=200)
+    events = [
+        dict(task_attempt="committed", event="llm_call", call_id="c", call={"provider_usage": {"input_tokens": 57}}),
+        dict(event="llm_call_started", call_id="call1", call={"http_attempts": []}),
+        dict(event="span_started", kind="http_attempt", attributes=first),
+        dict(event="http_result", **first),
+        dict(event="provider_retry", call_id="call1", seconds=1.5),
+        dict(event="span_started", kind="http_attempt", attributes=second),
+        dict(event="http_result", provider_usage=dict(input_tokens=7, output_tokens=0), **second),
+    ]
+    work = uncommitted_work(({"task_attempt": "orphan", **e} for e in events), {"committed"})
+    assert work["task_attempts"] == work["logical_calls"] == work["unfinished_calls"] == 1
+    assert work["http_attempts"] == 2 and work["http_retries"] == 1
+    assert work["provider_retry_seconds"] == 1.5 and work["http_status_counts"] == {"503": 1, "200": 1}
+    assert work["known_input_tokens"] == 7 and work["known_output_tokens"] == 0
+    assert work["measured_total_tokens"] is None
+    assert events[1]["call"] == {"http_attempts": []}
