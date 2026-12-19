@@ -127,6 +127,31 @@ def get_local_model(name: str, registry=None) -> LocalModel:
     return index[key]
 
 
+def distinct_workers(planned, registry):
+    """Reserve every first choice before filling repeated LAS debate slots."""
+    assigned, used = {}, set()
+    for agent, name in planned.items():
+        identity = get_local_model(name, registry).served.casefold()
+        if identity not in used:
+            assigned[agent] = name
+            used.add(identity)
+    # Prefer the native catalog order, then any additional bindings in file order.
+    order = {name.casefold(): i for i, name in enumerate(LOCAL_MODELS)}
+    candidates = sorted(registry, key=lambda name: order.get(registry[name].served.casefold(), len(order)))
+    for agent in planned:
+        if agent in assigned:
+            continue
+        for name in candidates:
+            identity = registry[name].served.casefold()
+            if identity not in used:
+                assigned[agent] = name
+                used.add(identity)
+                break
+        else:
+            raise BindingError(f"Need {len(planned)} distinct served models for this roster")
+    return {agent: assigned[agent] for agent in planned}
+
+
 def positive_int(value: str) -> int:
     number = int(value)
     if number <= 0:
