@@ -4,6 +4,8 @@ This repository contains the MBPP code-generation demo for **LLM-as-Scheduler: A
 
 The demo implements a fixed multi-agent MBPP workflow and the LAS variant that adds a gate plus an LLM scheduler for dynamic routing.
 
+See [matched local LAS](docs/matched-local.md) for frozen pilot and study plans, offline checks, authorized pilot execution, recovery and analysis. See the [control evidence](docs/matched-evidence.md) for verification limits.
+
 ## Repository Layout
 
 ```text

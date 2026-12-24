@@ -27,10 +27,14 @@ def number(text):
 
 
 def choice(text, options):
-    lines = re.findall(r"(?im)^\s*(?:final\s+(?:answer|choice)|answer)\s*:\s*(.*)$", text)
-    if len(lines) > 1:
+    fields = list(re.finditer(r"(?im)^[ \t]*(?:final\s+(?:answer|choice)|answer)\s*:", text))
+    if len(fields) > 1:
         return None
-    match = re.fullmatch(r"(?:\(([a-z])\)|([a-z]))", (lines or [text])[0].strip(), re.I)
+    if fields:
+        before, text = text[:fields[0].start()], text[fields[0].end():]
+        if re.search(r"(?im)^[ \t]*\(?[a-z]\)?[ \t]*$", before):
+            return None
+    match = re.fullmatch(r"(?:\(([a-z])\)|([a-z]))", text.strip(), re.I)
     if match:
         label = (match[1] or match[2]).upper()
         return label if label in options else None
@@ -73,6 +77,8 @@ def tally(roster, votes, gold=None):
     if gold is not None:
         hits = parsed.count(gold)
         result.update(correct_votes=hits, fraction=hits / n, strict_majority=complete and hits * 2 > n,
+                      recorded_majority=bool(parsed) and hits * 2 > len(parsed),
+                      individual_correct={v["agent"]: v.get("label") == gold for v in singles},
                       tie=complete and hits * 2 == n)
     return result
 
@@ -98,6 +104,8 @@ def feasible(start, calendars):
 def inspect_code(text, name):
     if not text.strip():
         return "", "missing_code"
+    if text.count("```") > 2:
+        return "", "multiple_programs"
     lines = text.strip().splitlines()
     code = text.strip()
     if len(lines) >= 3 and lines[0].strip().lower() in {"```", "```py", "```python"} and lines[-1].strip() == "```":
@@ -105,7 +113,10 @@ def inspect_code(text, name):
     for attempt in range(2):
         try:
             tree = ast.parse(code)
-            if any(isinstance(node, ast.FunctionDef) and node.name == name for node in tree.body):
+            entries = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name]
+            if len(entries) > 1:
+                return "", "multiple_entry_points"
+            if entries:
                 return code, None
             error = "missing_entry_point"
         except (SyntaxError, RecursionError, ValueError):
@@ -158,6 +169,10 @@ def public_check(task, text):
         valid = tokens(text) not in ([], ["answer"], ["final", "answer"])
     elif dataset == "masbench-scheduling":
         valid = slot(text) is not None
+    elif dataset == "natural-plan-calendar":
+        valid = planning.calendar_slot(text) is not None
+    elif dataset == "natural-plan-trip":
+        valid = bool(planning.trip_stays(text))
     elif dataset == "natural-plan-meeting":
         valid = planning.valid_steps(text)
     elif dataset == "travelplanner-sole":
@@ -168,9 +183,10 @@ def public_check(task, text):
 
 
 def stage_check(task, text, stage=None):
-    if "evalplus" in task and stage != "testing":
+    if "evalplus" in task and stage != "testing" and not task.get("matched"):
         text = worker_answer(text, code=True)
-    elif stage == "debate" and task["dataset"] not in ("natural-plan-meeting", "travelplanner-sole"):
+    elif (stage == "debate" and not task["dataset"].startswith("natural-plan-")
+          and task["dataset"] != "travelplanner-sole" and not task.get("matched")):
         # Preserve a valid signed number. The generic bullet fallback would drop its minus sign.
         if task["dataset"] not in ("gsm8k", "math500") or number(text) is None:
             text = worker_answer(text)
@@ -205,7 +221,7 @@ def grade_prediction(task, text, votes=None):
         return grade(task, text, votes)
     except (TimeoutError, subprocess.TimeoutExpired):
         return dict(valid_answer=None, correct=None, evaluation_error="grader_timeout")
-    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, ImportError, subprocess.SubprocessError) as exc:
         return dict(valid_answer=None, correct=None, evaluation_error="grader_failure", error_type=type(exc).__name__)
 
 
@@ -227,24 +243,33 @@ def grade(task, text, votes=None):
         return dict(valid_answer=valid, correct=number(text) == expected,
                     parsed_prediction=str(number(text)) if valid else None)
     if dataset.startswith("hiddenbench"):
+        if private not in task["options"]:
+            raise ValueError("Invalid HiddenBench key")
         decision = text == private
         details = {phase: tally(task["agents"], group, private) for phase, group in (votes or {}).items()}
         if task["vote_mode"] == "strict":
+            for phase in ("pre", "post"):
+                if phase not in details:
+                    details[phase] = tally(task["agents"], [], private)
             valid, correct = details["post"]["complete"], details["post"]["strict_majority"]
         else:
             correct = decision
-        return dict(valid_answer=valid, correct=correct, coordinator_correct=decision,
+        return dict(valid_answer=valid, correct=correct, parsed_prediction=text, coordinator_correct=decision,
                     coordinator_valid_answer=reason is None, vote_outcomes=details)
     if dataset == "masbench-reasoning":
         actual, expected = tokens(text), tokens(private)
         hits = sum((Counter(actual) & Counter(expected)).values())
-        return dict(valid_answer=valid, correct=valid and actual == expected,
+        return dict(valid_answer=valid, correct=valid and actual == expected, parsed_prediction=" ".join(actual),
                     f1=2 * hits / (len(actual) + len(expected)) if valid and hits else 0.0)
     if dataset == "masbench-scheduling":
         start = slot(text)
         match = valid and [start // 10, start // 10 + 2] in private["solutions"]
         free = valid and feasible(start, private["calendars"])
-        return dict(valid_answer=valid, correct=match and free, reference_slot_correct=match, calendar_feasible=free)
+        return dict(valid_answer=valid, correct=match and free, parsed_prediction=start, reference_slot_correct=match, calendar_feasible=free)
+    if dataset == "natural-plan-calendar":
+        return planning.grade_calendar(text, private)
+    if dataset == "natural-plan-trip":
+        return planning.grade_trip(text, private)
     if dataset == "natural-plan-meeting":
         return planning.grade_meeting(text, private)
     if dataset == "travelplanner-sole":
@@ -254,7 +279,8 @@ def grade(task, text, votes=None):
         return subprocess_grade("travel", task["checker"], private, plan)
     if dataset == "math500":
         correct = valid and subprocess_grade("math", task.get("checker"), private, text)
-        return dict(valid_answer=valid, correct=correct, parsed_prediction=expression(text))
+        return dict(valid_answer=valid, correct=correct, parsed_prediction=expression(text),
+                    extraction_status="ok" if valid else "invalid_expression")
     if "evalplus" in task:
         suites = grade_plus(task, text) if valid else {
             name: {"status": "invalid", "passed": 0, "total": len(private[name + "_input"])}

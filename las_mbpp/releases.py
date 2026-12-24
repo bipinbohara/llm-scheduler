@@ -49,6 +49,14 @@ FILES = {
         "math_normalize.py": (f"{RAW}/openai/prm800k/{PRM}/prm800k/grading/math_normalize.py",
                               "13998bf8c35bdc8a76868c84e1704a78567e2552557fda69027cc186568d3a4d"),
     },
+    "natural-plan-calendar": {
+        "calendar.json": (f"{RAW}/google-deepmind/natural-plan/{MEETING}/data/calendar_scheduling.json",
+                          "3f34ff275b22202e16f750560f39805860378ba30f4e15cd80cf37986bcd484d"),
+    },
+    "natural-plan-trip": {
+        "trip.json": (f"{RAW}/google-deepmind/natural-plan/{MEETING}/data/trip_planning.json",
+                      "15c4755daec9433115f3a9f0dfdca5edafd4a10a7f51b742315eee65c6281e08"),
+    },
     "natural-plan-meeting": {
         "meeting.json": (f"{RAW}/google-deepmind/natural-plan/{MEETING}/data/meeting_planning.json",
                          "cabd5537667e97d15faf0c3f0187b8eefc720abf0e03fedf8e52dd01c596d53a"),
@@ -192,8 +200,13 @@ def release(dataset):
         raise ValueError("Unknown benchmark release")
     cache = Path(os.getenv("XDG_CACHE_HOME", Path.home() / ".cache"))
     root = Path(os.getenv("BENCHMARK_DATA_ROOT", cache / "las_mbpp")).resolve()
-    root.mkdir(parents=True, exist_ok=True)
     dest = root / name
+    if os.getenv("LAS_OFFLINE") == "1":
+        marker = json.dumps(verify(name, dest), sort_keys=True)
+        if (dest / ".prepared").read_text() != marker:
+            raise ValueError(f"Unrecognized release directory {dest}")
+        return dest, hashlib.sha256(marker.encode()).hexdigest()
+    root.mkdir(parents=True, exist_ok=True)
     with (root / f".{name}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not dest.exists():

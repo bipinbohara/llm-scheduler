@@ -81,3 +81,44 @@ def recover(path: Path, *, repair=False, keep=True):
                 return rows, len(line)
             if keep:
                 rows.append(row)
+
+
+def interrupted_calls(path, committed):
+    """Index previous attempts, preserving reservations that might still be running."""
+    previous, calls, pending, work, seen = {}, {}, {}, {}, set()
+    with path.open("rb") as stream:
+        for line in stream:
+            row = json.loads(line)
+            key = (row["split"], row["task_id"])
+            if key in committed:
+                continue
+            event = row["event"]
+            if event == "task_started":
+                previous[key] = row["task_attempt"]
+            if event in ("llm_call_started", "llm_call"):
+                call = row["call"]
+                calls[call["call_id"]] = call
+            if event == "work_reserved":
+                if row["work_id"] in seen:
+                    raise ValueError("Duplicate reservation")
+                seen.add(row["work_id"])
+                pending[row["work_id"]] = row["call_id"]
+            if event == "http_result":
+                if pending.pop(row["work_id"], None) != row["call_id"]:
+                    raise ValueError("Unknown work result")
+                row.pop("protected_response", None)
+                work.setdefault(row["call_id"], []).append(row)
+    if pending:
+        raise ValueError(f"Unresolved dispatch, reconcile before resume: {list(pending)}")
+    for cid, call in calls.items():
+        sends = work.get(cid, [])
+        if [s["ordinal"] for s in sends] != list(range(1, len(sends)+1)) or len(sends) > 3:
+            raise ValueError("Invalid transport lineage")
+        if call.get("failure_category") == "model_binding":
+            raise ValueError("Cannot resume an identity failure")
+        if "response" in call:
+            continue
+        if sends and (not sends[-1]["retryable"] or len(sends) == 3):
+            raise ValueError(f"Unresolved or exhausted operation {cid}, cannot resend")
+        call["prior_work"] = sends
+    return previous, calls

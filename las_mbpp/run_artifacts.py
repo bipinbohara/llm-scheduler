@@ -24,6 +24,7 @@ import fcntl
 import pandas as pd
 
 from las_mbpp import journals
+from las_mbpp.matched import digest as artifact_digest
 from las_mbpp.experiment_report import (
     benchmark_metrics, call_metrics, chrome_trace, excel_cell, summarize, uncommitted_work, workbook,
 )
@@ -118,7 +119,7 @@ def write_json(path: Path, data) -> None:
 
 
 CALL_PHASES = {
-    "vote_pre": "voting", "vote_post": "voting",
+    "format_repair": "finalization", "vote_pre": "voting", "vote_post": "voting",
     "debate_initial": "worker", "debate_final": "collaboration", "consensus": "aggregation",
     "reflection": "extra_processing", "verification": "extra_processing",
     "error_correction": "extra_processing", "router_decision": "routing",
@@ -156,6 +157,32 @@ class TracedClient:
                 "prompt_sha256": hashlib.sha256(journals.json_line(request)).hexdigest(),
                 "http_attempts": [],
             }
+            if trace and trace.run.settings.get("matched"):
+                settings = trace.run.settings
+                role = "scheduler" if self.component == "router" else "worker"
+                slot = ("LAS" if role == "scheduler" else agent.removeprefix("debate_agent_")
+                        if agent.startswith("debate_agent_") else "A")
+                planned = settings["las_model" if role == "scheduler" else "model"]
+                assigned = planned if role == "scheduler" else trace.slots[slot]
+                if model != assigned:
+                    raise BindingError("Call disagrees with planned slot")
+                ordinal = 1 + sum(c["stage_name"] == stage and c["agent_name"] == agent for c in self.calls)
+                call_id = f"{trace.run.run_id}/{trace.fields['evaluation_index']}/{stage}/{agent}/{ordinal}"
+                call["parameter"].pop("max_tokens", None)
+                call.update(call_id=call_id, slot_id=slot, configured_model=planned, planned_model=planned,
+                            assigned_model=assigned, role_class=role, execution_id=PARENT.get(),
+                            task_attempt_id=trace.fields["task_attempt"], repair_of=getattr(trace, "repair_of", None),
+                            deployment_id=settings["matched"]["deployments"][assigned]["deployment_id"])
+                old = trace.run.prior_calls.get(call_id)
+                if old:
+                    if old["prompt_sha256"] != call["prompt_sha256"] or old["assigned_model"] != assigned:
+                        raise BindingError("Interrupted request changed")
+                    if "response" in old:
+                        self.calls.append(old)
+                        trace.event("reused_call", call_id=call_id, original_attempt=old["task_attempt_id"])
+                        return dict(old, output_text=old["response"], latency_sec=old["wall_sec"],
+                                    _trace_call_id=call_id)
+                    call["prior_work"] = old["prior_work"]
             self.calls.append(call)
         if trace:
             settings = trace.run.settings
@@ -168,7 +195,10 @@ class TracedClient:
                 binding = {**binding, **settings["worker_bindings"][model]}
                 call["planned_model"] = settings["model"]
                 endpoint = binding["endpoint"]
-            if binding:
+            if settings.get("matched"):
+                call["served_model"] = None
+                call["timeout"] = settings["matched"]["read_timeout_s"]
+            elif binding:
                 call.update(served_model=binding["served_model"], tier=binding["tier"], timeout=binding["timeout"])
             call["endpoint_sha256"] = hashlib.sha256(endpoint.encode()).hexdigest() if endpoint else None
             call["backend"] = settings.get(prefix + "llm_api", call["backend"])
@@ -202,6 +232,8 @@ class TracedClient:
                     api_fee=response.get("api_fee"), ttft_seconds=None,
                     reasoning_only=response.get("reasoning_only"), failure_category=response.get("failure_category"),
                 )
+                if trace and trace.run.settings.get("matched"):
+                    call["served_model"] = response.get("reported_model")
                 response["_trace_call_id"] = call["call_id"]
                 return response
             finally:
@@ -309,6 +341,7 @@ class RunArtifacts:
         self.export_every = args.export_every
         self.period = args.heartbeat_seconds
         self.records: dict[tuple, dict] = {}
+        self.previous, self.prior_calls = {}, {}
         self.guard = RLock()
         self.activity = {}
         self.stop = Event()
@@ -336,7 +369,7 @@ class RunArtifacts:
                 raise RuntimeError('Excel output requires: pip install -e ".[excel]"') from exc
         label = re.sub(r"[^A-Za-z0-9._-]+", "_", args.run_name or "").strip("._-")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
-        self.run_id = args.resume or stamp + (f"_{label}" if label else "")
+        self.run_id = args.resume or (getattr(args, "matched", None) or {}).get("run_id") or stamp + (f"_{label}" if label else "")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", self.run_id):
             raise ValueError("--resume must be a run ID, without directory components.")
         result = args.result_file.resolve() if args.result_file else None
@@ -360,7 +393,7 @@ class RunArtifacts:
     def __enter__(self):
         if self.resume and not self.config_path.is_file():
             raise FileNotFoundError(f"No saved run configuration at {self.config_path}. Check --dataset and --output_dir.")
-        self.path.mkdir(parents=True, exist_ok=True)
+        self.path.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.lock = journals.open_writer_lock(self.path / ".run.lock")
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -415,6 +448,8 @@ class RunArtifacts:
                     or type(record["task_id"]) is not type(key[1]) or record["task_id"] != key[1]):
                 raise ValueError("Inconsistent prediction identity")
             attempts = record["output_attempts"]
+            if "artifact_hash" in record and (not attempts or record["artifact_hash"] != artifact_digest(attempts[-1])):
+                raise ValueError("Sealed artifact changed")
             if (not attempts or [a["index"] for a in attempts] != list(range(1, len(attempts) + 1))
                     or attempts[-1]["prediction"] != summary["final_code"]
                     or attempts[-1]["retry_scheduled"] or any(not a["retry_scheduled"] for a in attempts[:-1])):
@@ -471,6 +506,8 @@ class RunArtifacts:
                 if not self.record_path(key).with_suffix(".csv").exists():
                     self.export_task(key, record)
             self.recover_work()
+            if settings.get("matched"):
+                self.previous, self.prior_calls = journals.interrupted_calls(self.journal_paths["events"], self.records)
             self.last_commit = records[-1].get("committed_at") if records else None
             rng = records[-1].get("rng_state", self.initial_rng) if records else self.initial_rng
             random.setstate((rng[0], tuple(rng[1]), rng[2]))
@@ -566,6 +603,10 @@ class RunArtifacts:
                     log.write(line + "\n")
 
     def redact_task(self, record):
+        # The protected matched campaign (mode 0700) must retain exact outputs for
+        # replay, even if an answer quotes part of a worker's own evidence.
+        if self.settings.get("matched"):
+            return self.redact(record)
         hide = self.evidence_filters.get((record.get("split"), record.get("task_id")))
         return self.redact(hide(record) if hide else record)
 
@@ -590,10 +631,12 @@ class RunArtifacts:
     def task(self, task):
         key = (task["split"], task["task_id"])
         trace = TaskTrace(self, task, self.indices[key])
+        trace.slots = task.get("debate_models")
+        trace.fields.update(previous_attempt_id=self.previous.get(key), source_id=task.get("source_id", task["task_id"]))
         token = CURRENT.set(trace)
         with self.guard:
             self.activity[trace.fields["task_attempt"]] = {**trace.fields, "spans": {}}
-        trace.event("task_started")
+        trace.event("task_started", planned_slots=trace.slots, observation_sha256=task.get("observation_sha256"))
         try:
             with span("evaluation.sample", "sample"):
                 yield trace
@@ -691,6 +734,8 @@ class RunArtifacts:
                 selected = next((row for row in reversed(rows) if row["stage_name"] == "debate_final"
                                  and row["agent_name"] == agent), selected)
             final_call_id = selected.get("workflow_call_id")
+        if attempts:
+            final_call_id = attempts[-1].get("producer_call_id", final_call_id)
         raw_response = next((call.get("response") for call in calls if call["call_id"] == final_call_id), None)
         summary = {
             "sample_wall_seconds": timings.get("evaluation.sample", elapsed),
@@ -751,6 +796,10 @@ class RunArtifacts:
         })
         if score is not None:
             record["execution"]["allocated_workers"] = len(task.get("agents", "ABC"))
+        if attempts:
+            record.update(artifact_hash=artifact_digest(record["output_attempts"][-1]),
+                          submitted_at=trace.events[0]["timestamp"], terminal_at=trace.events[-1]["timestamp"],
+                          observation_sha256=task.get("observation_sha256"), planned_slots=trace.slots)
         record["item"] = identity(task)
         record["summary"]["run_id"] = self.run_id
         with self.guard:
@@ -767,6 +816,37 @@ class RunArtifacts:
             f"{key[0]}/{key[1]} {outcome} | calls={len(calls)} tokens={summary['total_tokens']} "
             f"wall={elapsed:.3f}s | {len(self.records)}/{len(self.items)} complete"
         )
+
+    @staticmethod
+    def retry_changed(task, record):
+        """Compare all public decisions to the current parser, with no reference feedback."""
+        from las_mbpp.scoring import ballot, public_check, stage_check
+        if not task.get("matched"):
+            return False
+        for attempt in record["output_attempts"]:
+            if not attempt["execution_error"] and task.get("vote_mode") != "strict":
+                producer = next((c for c in record["calls"] if c["call_id"] == attempt.get("producer_call_id")), None)
+                raw = producer["response"] if producer else attempt["prediction"]
+                extracted, reason = public_check(task, raw)
+                if extracted != attempt["prediction"]:
+                    return True
+                if bool(reason) != bool(attempt["output_format_error"]):
+                    return True
+        for call in record["calls"]:
+            if call["stage_name"].startswith("vote_") and call["ok"]:
+                for group in record["output_attempts"][-1]["votes"].values():
+                    for vote in group:
+                        for item in vote["attempts"]:
+                            if item["call_id"] == call["call_id"] and call["finish_reason"] != "length":
+                                if item["label"] != ballot(call["response"], task["options"]):
+                                    return True
+        for stage in record["stages"]:
+            if stage.get("gate_decision") and stage["stage_name"] != "consensus":
+                name = "debate" if stage["stage_name"].startswith("debate") else stage["stage_name"]
+                check = stage_check(task, stage["agent_output"], name)
+                if check["code"] != stage["output_code"] or check["passed_all"] != stage["is_correct"]:
+                    return True
+        return False
 
     def replay(self, tasks, compare_profile=None):
         """Reconstruct a selected cohort without loading a model or modifying its inference journal."""
@@ -804,7 +884,15 @@ class RunArtifacts:
                 by_id = {(t["split"], t["task_id"]): t for t in tasks}
                 cohort = [by_id[key] for key in self.records]
             selected_grades = self.dataset in SELECTED_GRADES and method != "math-verify"
+            prior_grades = {}
+            if saved["settings"].get("matched"):
+                for entry in journals.recover(self.file("grades.jsonl"))[0]:
+                    k = entry["split"], entry["task_id"]
+                    if entry["source_sha256"] != digest or k in prior_grades or k not in self.records:
+                        raise ValueError("Stale or duplicate source grade")
+                    prior_grades[k] = entry["score"]
             for task in cohort:
+                started = time.perf_counter()
                 key = (task["split"], task["task_id"])
                 row = self.records.get(key)
                 if not row and not selected_grades:
@@ -815,11 +903,15 @@ class RunArtifacts:
                 error = row["grade"].get("execution_error") if row else None
                 if error and self.dataset in ("natural-plan-meeting", "medxpertqa-text", "travelplanner-sole"):
                     prediction = ""
-                if error and not selected_grades:
+                if error and (saved["settings"].get("matched") or not selected_grades):
                     score = row["grade"]
                 else:
                     score = grade_prediction(task, prediction, votes)
+                prior = prior_grades.get(key)
                 results.append({"item": selected[key], "submitted": bool(row), "grade": score,
+                                "grading_elapsed_s": time.perf_counter()-started,
+                                "grade_changed": prior != score if prior is not None else None,
+                                "requires_fresh_inference": bool(row and self.retry_changed(task, row)),
                                 "method_status": error or ("submitted" if row else "missing"),
                                 "summary": {"dataset": self.dataset, "format_retries": max(0, len(attempts) - 1),
                                             "vote_mode": task.get("vote_mode"),
@@ -832,8 +924,11 @@ class RunArtifacts:
                       "dataset": self.dataset, "release_hash": tasks[0].get("release_hash"), "grader_method": method,
                       "selected": len(tasks), "submitted": len(records), "graded": len(results),
                       "metrics": metrics, "grades": [
-                          {k: row[k] for k in ("item", "submitted", "method_status", "grade")} for row in results
+                          {k: row[k] for k in ("item", "submitted", "method_status", "grade", "grade_changed", "requires_fresh_inference", "grading_elapsed_s")} for row in results
                       ]}
+            if any(r["requires_fresh_inference"] for r in results):
+                report["diagnostic_only"] = True
+                report["metrics"]["complete_score"] = None
             if compare_profile:
                 from las_mbpp.experiment_report import compare_profiles
 
@@ -870,7 +965,8 @@ class RunArtifacts:
         for row in previous:
             key = (row["split"], row["task_id"])
             if (key not in pending or key in grades or type(key[1]) not in (int, str)
-                    or row["source_sha256"] != digest or row["signature"] != self.signature()):
+                    or row["source_sha256"] != digest or row["signature"] != self.signature()
+                    or row.get("artifact_hash") != self.records[key].get("artifact_hash")):
                 raise ValueError("Stale, duplicate or foreign grade")
             if grade_outcome(row["score"]) not in ("correct", "incorrect", "invalid"):
                 raise ValueError("Unresolved grade in completed grade journal")
@@ -879,11 +975,24 @@ class RunArtifacts:
             record = self.records[key]
             if key not in grades:
                 started = time.perf_counter()
-                score = grade_prediction(task, record["summary"]["final_code"])
+                sealed = record["output_attempts"][-1]
+                if record.get("artifact_hash", artifact_digest(sealed)) != artifact_digest(sealed):
+                    raise ValueError("Invalid sealed prediction")
+                score = grade_prediction(task, record["summary"]["final_code"], sealed["votes"])
                 row = dict(split=key[0], task_id=key[1], source_sha256=digest, signature=self.signature(),
                            score=self.redact(score), scoring_seconds=time.perf_counter() - started)
+                row.update(artifact_hash=artifact_digest(sealed), task_attempt_id=record["task_attempt"],
+                           scorer_version=self.provenance["code_sha256"])
+                if task.get("matched"):
+                    row.update(parser_version=self.settings["adapter_sha256"],
+                               metric=self.settings["matched"]["rule"]["primary_metric"],
+                               extracted_answer=score.get("parsed_prediction", sealed["prediction"]),
+                               reference_ref=[task["release_hash"], task["source_id"]],
+                               complete=score.get("valid_answer"))
                 if score["correct"] is not None:
                     journals.append(path, row)
+                else:
+                    journals.append(self.file("grade_errors.jsonl"), row)
             else:
                 row = grades[key]
             score = row["score"]

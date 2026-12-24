@@ -231,3 +231,77 @@ def travel_worker(directory, query=None, plan=None):
         finally:
             os.chdir(directory)
             sys.path.pop(0)
+
+
+# Public extraction follows the release. Structural diagnostics never feed back into generation.
+CALENDAR_SLOT = re.compile(r"([A-Za-z]+), ([0-9]+):([0-9]+) - ([0-9]+):([0-9]+)")
+FLIGHT = re.compile(r"Day (\d+).*from (\w+) to (\w+)")
+
+
+def calendar_slot(text):
+    match = CALENDAR_SLOT.search(text)
+    if match:
+        day, h, m, end, minutes = match.groups()
+        if len(h) <= 3 and len(end) <= 3:
+            return [day, int(h) + .5 * (m == "30"), int(end) + .5 * (minutes == "30")]
+
+
+def grade_calendar(text, row):
+    expected = calendar_slot(row["golden_plan"])
+    if not expected:
+        raise ValueError("Invalid calendar reference")
+    parsed = calendar_slot(text)
+    slots = CALENDAR_SLOT.findall(text)
+    off_grid = any(m not in ("00", "30") or n not in ("00", "30") for _, _, m, _, n in slots)
+    strict = bool(parsed and len(slots) == 1 and not off_grid and 0 <= parsed[1] < parsed[2] <= 24
+                  and parsed[0] in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday"))
+    return dict(valid_answer=bool(parsed), correct=parsed == expected, released_solve=parsed == expected,
+                parsed_prediction=parsed, strict_valid=strict, off_grid=off_grid, multiple_slots=len(slots) > 1,
+                exact_plan_match=strict and parsed == expected)
+
+
+def trip_stays(text):
+    cities, days = [], [1]
+    last = horizon = None
+    try:
+        for line in text.splitlines():
+            if header := re.search(r"European cities for (\d+) days", line):
+                horizon = int(header[1])
+            if visit := re.search(r"\d+-(\d+)", line):
+                last = int(visit[1])
+                if last == horizon:
+                    break
+            if flight := FLIGHT.search(line):
+                if not cities:
+                    cities.append(flight[2])
+                cities.append(flight[3])
+                days.append(int(flight[1]))
+    except ValueError:
+        return []
+    if not cities or last is None:
+        return []
+    days.append(last)
+    return [[city, days[i+1] - days[i] + 1] for i, city in enumerate(cities)]
+
+
+def grade_trip(text, row):
+    expected = [[city, int(n)] for city, n in zip(filter(None, row["cities"].split("**")),
+                                                  filter(None, row["durations"].split("**")), strict=True)]
+    if not expected:
+        raise ValueError("Invalid trip reference")
+    actual = trip_stays(text)
+    flights = FLIGHT.findall(text)
+    continuous = bool(flights) and all(a[2] == b[1] for a, b in zip(flights, flights[1:]))
+    rules = row.get("flight_rules", "")
+    possible = all(f"{a} and {b}" in rules or f"{b} and {a}" in rules or f"from {a} to {b}" in rules
+                   for _, a, b in flights) if rules else None
+    positive = bool(actual) and all(n > 0 for _, n in actual)
+    complete = len(actual) == len(expected) == len(flights) + 1
+    unique = len({city for city, _ in actual}) == len(actual)
+    horizon = sum(n-1 for _, n in actual) == sum(n-1 for _, n in expected)
+    structural = positive and complete and continuous and unique and horizon and possible is not False
+    match = actual[:len(expected)] == expected
+    return dict(valid_answer=bool(actual), parsed_prediction=actual, correct=match, released_solve=match,
+                exact_plan_match=actual == expected, complete_stays=complete, positive_stays=positive,
+                continuous_flights=continuous, possible_flights=possible, distinct_cities=unique,
+                matches_horizon=horizon, structurally_valid=structural, strict_valid=structural)

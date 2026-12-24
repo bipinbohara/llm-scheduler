@@ -1,0 +1,757 @@
+"""Offline reconstruction from native journals. Only HTTP result rows carry chat usage."""
+
+import csv
+import hashlib
+import json
+import math
+from collections import defaultdict
+from pathlib import Path
+
+from las_mbpp import journals
+from las_mbpp.experiment_report import distribution
+from las_mbpp.local_models import conflicting_aliases, unique_object
+from las_mbpp.matched import digest
+from las_mbpp.releases import sha256
+from las_mbpp.run_artifacts import atomic_write, write_json
+
+TOKENS = ("input_tokens", "raw_output_tokens", "raw_total_tokens")
+
+
+def counters(row, schema="las"):
+    raw = {"las": row.get("raw_usage"), "masrouter": row.get("usage"), "evorouter": row}[schema] or {}
+    values = [
+        raw.get("prompt_tokens") if raw.get("prompt_tokens") is not None else raw.get("input_tokens"),
+        raw.get("completion_tokens") if raw.get("completion_tokens") is not None else raw.get("output_tokens"),
+        raw.get("total_tokens"),
+    ]
+    source = "provider" if any(x is not None for x in values) else "missing"
+    if (
+        conflicting_aliases(raw)
+        or any(x is not None and (type(x) is not int or x < 0) for x in values)
+        or None not in values
+        and sum(values[:2]) != values[2]
+    ):
+        values, source = [None] * 3, "conflict"
+    elif None not in values[:2] and values[2] is None:
+        values[2], source = sum(values[:2]), "derived"
+    return dict(zip(TOKENS, values), usage_source=source, usage_complete=None not in values)
+
+
+def measure(values, unit):
+    observations = [v for v in values if v is not None]
+    missing = len(values) - len(observations)
+    stats = distribution(observations)
+    return dict(
+        unit=unit,
+        expected=len(values),
+        observed=len(observations),
+        missing=missing,
+        known=stats["sum"],
+        total=stats["sum"] if not missing else None,
+        reason="missing measurement" if missing else None,
+        median=stats["p50"],
+        p95=stats["p95"],
+    )
+
+
+def totals(work):
+    result = {k: measure([r.get(k) for r in work], "tokens") for k in TOKENS}
+    result["elapsed_s"] = measure([r.get("elapsed_s") for r in work], "seconds")
+    result["complete_triples"] = sum(bool(r.get("usage_complete")) for r in work)
+    return result
+
+
+def intervals(spans, parent=None):
+    duration = occupied = 0
+    cursor = -math.inf
+    for start, end in sorted(spans):
+        if end < start:
+            raise ValueError("Negative interval")
+        if parent:
+            start, end = max(start, parent[0]), min(end, parent[1])
+        duration += max(0, end - start)
+        occupied += max(0, end - max(cursor, start))
+        cursor = max(cursor, end)
+    result = dict(cumulative_s=duration, occupied_s=occupied, overlap_s=duration - occupied)
+    if parent:
+        result["exclusive_s"] = parent[1] - parent[0] - occupied
+    return result
+
+
+def cost(work, rates):
+    """Opt-in local tariff only. Missing identity, coverage or rate is unknown."""
+    if not rates or not rates.get("unit") or not rates.get("version"):
+        return None
+    if work["kind"] == "classifier":
+        seconds = work.get("elapsed_s")
+        if rates.get("classifier_per_second") is None or seconds is None:
+            return None
+        return seconds * rates["classifier_per_second"]
+    price = rates.get("models", {}).get(work["served_model"])
+    if not price or not work["usage_complete"] or work["served_model"] != work["requested_model"]:
+        return None
+    if price.get("deployment_id") != work["deployment_id"] or price.get("deployment_id") is None:
+        return None
+    if any(price.get(k) is None for k in ("per_input_token", "per_raw_output_token")):
+        return None
+    return (
+        work["input_tokens"] * price["per_input_token"] + work["raw_output_tokens"] * price["per_raw_output_token"]
+    )
+
+
+def shared_charges(rates):
+    """Index exclusive shares of user-supplied charges. Never infer a share from usage."""
+    seen, allocations = set(), {}
+    for batch in (rates or {}).get("shared_charges", []):
+        key, amount, shares = batch.get("charge_id"), batch.get("amount"), batch.get("shares")
+        if (
+            not rates.get("unit")
+            or not rates.get("version")
+            or not isinstance(key, str)
+            or not key
+            or key in seen
+            or not batch.get("deployment_id")
+            or type(amount) not in (float, int)
+            or not math.isfinite(amount)
+            or amount < 0
+            or not isinstance(shares, dict)
+            or any(type(v) not in (float, int) or not 0 <= v <= 1 for v in shares.values())
+            or not math.isclose(math.fsum(shares.values()), 1, rel_tol=0, abs_tol=1e-12)
+            or shares.keys() & allocations.keys()
+        ):
+            raise ValueError("Invalid or duplicate shared charge")
+        seen.add(key)
+        for wid, share in shares.items():
+            allocations[wid] = (batch["deployment_id"], key, share, amount * share)
+    return allocations
+
+
+def missing_cost_reason(work, rates):
+    if work["cost"] is not None:
+        return None
+    if not rates or not rates.get("version") or not rates.get("unit"):
+        return "missing versioned tariff"
+    if work["kind"] == "classifier":
+        return "missing classifier rate or duration"
+    if work["served_model"] != work["requested_model"]:
+        return "unknown or mismatched served model"
+    if not work["usage_complete"]:
+        return "incomplete or conflicting usage"
+    return "missing rate for deployment"
+
+
+def read_rows(path):
+    rows, tail = journals.recover(path)
+    if tail:
+        raise ValueError(f"Torn journal {path}, resume before analysis")
+    return rows
+
+
+def physical(events, deployments):
+    """Join calls and reservations even if no task was committed. Do not count wrapper spans."""
+    calls, pending, sends, actors, gates = {}, {}, [], {}, {}
+    starts, executions, completed = {}, defaultdict(list), set()
+    seen, ordinal = set(), defaultdict(list)
+    for e in events:
+        kind = e["event"]
+        if kind in ("llm_call_started", "llm_call"):
+            c = e["call"]
+            calls[c["call_id"]] = c
+            if kind == "llm_call_started":
+                if c["execution_id"] in actors or c["call_id"] in completed:
+                    raise ValueError("Duplicate execution or reopened call")
+                starts.setdefault(c["call_id"], c["started_utc"])
+                executions[c["call_id"]].append(c["execution_id"])
+                actors[c["execution_id"]] = dict(
+                    execution_id=c["execution_id"],
+                    task_attempt_id=e["task_attempt"],
+                    role=c["stage_name"],
+                    agent_id=c["agent_name"],
+                    role_class=c["role_class"],
+                    slot_id=c["slot_id"],
+                    phase=c["attribution"],
+                    order=e["event_index"],
+                    start=c["started_utc"],
+                    outcome="interrupted",
+                    end=None,
+                    elapsed_s=None,
+                    call_id=c["call_id"],
+                    repair_of=c.get("repair_of"),
+                    execution_attempt=len(executions[c["call_id"]]),
+                    output_attempt=c["output_attempt"],
+                    configured_model=c["configured_model"],
+                    planned_model=c["planned_model"],
+                    assigned_model=c["assigned_model"],
+                    round={"debate_initial": 1, "debate_final": 2}.get(c["stage_name"]),
+                )
+            else:
+                if "response" in c:
+                    completed.add(c["call_id"])
+                actors[c["execution_id"]].update(
+                    end=c["finished_utc"],
+                    elapsed_s=c["wall_sec"],
+                    outcome="ok" if c["ok"] else c.get("failure_category"),
+                    parent=e.get("span_id"),
+                )
+        elif kind == "span_finished" and e["kind"] == "node" and e["span_id"] in actors:
+            actors[e["span_id"]].update(
+                parent=e["parent_span_id"],
+                start=e["started_at"],
+                end=e["finished_at"],
+                elapsed_s=e["inclusive_seconds"],
+            )
+        elif kind == "gate_result":
+            if e["span_id"] in gates:
+                raise ValueError("Duplicate gate result")
+            gates[e["span_id"]] = dict(
+                kind="classifier",
+                task_attempt_id=e["task_attempt"],
+                agent_id=e["source_agent"],
+                work_id=f"{e['task_attempt']}/gate/{e['span_id']}",
+                phase=e["stage"],
+                started_at=e["started_at"],
+                ended_at=e["ended_at"],
+                decision=e["gate_decision"],
+                action=None,
+                classifier_score=e["classifier"],
+                score=e["score"],
+                threshold=e["threshold"],
+                elapsed_s=e["classifier_elapsed_s"],
+                routing_s=e["gate_elapsed_s"],
+                preview_clipped=None,
+            )
+        elif kind == "router_decision":
+            gate = gates[e["span_id"]]
+            if "scheduler_call_id" in gate or gate["decision"] != e["gate_decision"]:
+                raise ValueError("Duplicate or inconsistent routing decision")
+            gate.update(action=e["action"], scheduler_call_id=e["call_id"], preview_clipped=e["preview_clipped"])
+        elif kind == "work_reserved":
+            key, cid = e["work_id"], e["call_id"]
+            prior = ordinal[cid]
+            if (
+                key in seen
+                or cid not in calls
+                or e["ordinal"] != len(prior) + 1
+                or len(prior) >= 3
+                or e["predecessor"] != (prior[-1] if prior else None)
+                or e["requested_model"] != calls[cid]["assigned_model"]
+                or e["cap_flags"]
+            ):
+                raise ValueError("Duplicate, orphaned or invalid reservation")
+            pending[key] = (cid, calls[cid]["execution_id"])
+            prior.append(key)
+            seen.add(key)
+        elif kind == "http_result":
+            link = pending.pop(e["work_id"], None)
+            if not link or link[0] != e["call_id"]:
+                raise ValueError("Orphaned or duplicate work")
+            cid, execution = link
+            c = calls[cid]
+            if e.get("error_class") == "interrupted" and not e.get("status_code"):
+                pending[e["work_id"]] = link
+                continue
+            fields = (
+                "call_id",
+                "operation_id",
+                "attempt_id",
+                "work_id",
+                "ordinal",
+                "owner",
+                "predecessor",
+                "requested_model",
+                "served_model",
+                "status",
+                "error_class",
+                "finish_reason",
+                "fallback_of",
+                "retry_wait_s",
+                "started_at",
+                "ended_at",
+                "timeout_s",
+                "wire_sha256",
+                "cap_flags",
+                "input_sha256",
+                "status_code",
+                "channel",
+                "truncated",
+                "late",
+                "start_monotonic",
+                "retryable",
+            )
+            info = deployments.get(e["requested_model"], {})
+            sends.append(
+                dict(
+                    {k: e.get(k) for k in fields},
+                    **counters(e),
+                    task_attempt_id=e["task_attempt"],
+                    execution_id=execution,
+                    kind="chat",
+                    agent_id=c["agent_name"],
+                    role=c["stage_name"],
+                    role_class=c["role_class"],
+                    slot_id=c["slot_id"],
+                    repair_of=c.get("repair_of"),
+                    deployment_id=c["deployment_id"],
+                    revision=info.get("revision"),
+                    billing=None,
+                    elapsed_s=e["send_seconds"],
+                )
+            )
+    for row in sends:
+        cid = row["call_id"]
+        c = calls[cid]
+        row.update(
+            logical_start=starts[cid],
+            logical_end=c.get("finished_utc"),
+            logical_elapsed_s=c.get("wall_sec") if len(executions[cid]) == 1 else None,
+            recovered=row["ordinal"] > 1 and row["status"] == "ok",
+            exhausted=row["retryable"] and row["ordinal"] == 3,
+        )
+    return sends, list(actors.values()), list(gates.values()), list(pending)
+
+
+def work_summary(work):
+    return dict(
+        **totals(work),
+        logical_calls=len({w["call_id"] for w in work}),
+        sends=len(work),
+        failed=sum(w["status"] != "ok" for w in work),
+        successful=sum(w["status"] == "ok" for w in work),
+        retries=sum(w["ordinal"] > 1 or bool(w["repair_of"]) for w in work),
+        recovered=sum(w["recovered"] for w in work),
+        exhausted=sum(w["exhausted"] for w in work),
+        fallback=sum(bool(w["fallback_of"]) for w in work),
+        abandoned=sum(bool(w.get("abandoned")) for w in work),
+        affected_tasks=len({w["task_key"] for w in work if w["ordinal"] > 1 or w["repair_of"]}),
+    )
+
+
+def quality(rows):
+    admitted = [r for r in rows if r["admitted"]]
+    submitted = [r for r in admitted if r["submitted"]]
+    valid = [r for r in submitted if r["valid"]]
+    unresolved = sum(r["score"] is None for r in admitted)
+    binary = all(r["metric"] != "all_task_f1" for r in rows)
+    if len({r["metric"] for r in rows}) > 1:
+        raise ValueError("Cannot pool metrics")
+    complete = bool(admitted) and not unresolved
+    secondary = {}
+    if not binary:
+        secondary["answered_f1"] = sum(r["score"] for r in valid) / len(valid) if valid and complete else None
+        secondary["exact_match"] = sum(r["exact_match"] for r in admitted) / len(admitted) if complete else None
+    if rows and rows[0]["metric"] == "plus_pass_at_1":
+        secondary["base_pass_at_1"] = sum(r["base_pass"] for r in admitted) / len(admitted) if complete else None
+    return dict(
+        **secondary,
+        planned=len(rows),
+        blocked=sum(r["status"] == "blocked" for r in rows),
+        admitted=len(admitted),
+        submitted=len(submitted),
+        valid=len(valid),
+        invalid=sum(r["valid"] is False for r in submitted),
+        failed=sum(r["status"] == "failed" for r in submitted),
+        timed_out=sum(r["status"] == "timeout" for r in submitted),
+        unresolved=unresolved,
+        graded=sum(r["grade_status"] == "graded" for r in submitted),
+        paired=sum(r["paired"] for r in rows),
+        score=sum(r["score"] for r in admitted) / len(admitted) if complete else None,
+        completion=len(valid) / len(submitted) if submitted and not unresolved else None,
+        conditional_accuracy=sum(r["score"] for r in valid) / len(valid)
+        if valid and binary and not unresolved
+        else None,
+        early_accepts=sum(r["early_exit"] for r in submitted),
+        incorrect_early_accepts=sum(r["early_exit"] and r["score"] == 0 for r in submitted),
+        latency=measure([r["elapsed_s"] for r in submitted], "seconds"),
+    )
+
+
+def reconstruct(path, cell, rates=None, allocations=None):
+    """Return one row for every planned key, including blocked and interrupted keys."""
+    source = path / "experiment.tasks.jsonl"
+    config_file = path / "run_config.json"
+    config = json.loads(config_file.read_text()) if config_file.is_file() else {}
+    profile = config.get("settings", {}).get("matched", {})
+    if config and any(profile.get(k) != v for k, v in cell.items()):
+        raise ValueError("Cell configuration differs from campaign")
+    if not config and source.exists() and source.stat().st_size:
+        raise ValueError("Missing run metadata")
+    run = config.get("run_id")
+    ids = cell["ids"]
+    events, terminals, grades = defaultdict(list), {}, {}
+    event_file = path / "experiment.events.jsonl"
+    if event_file.exists():
+        with event_file.open("rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    raise ValueError("Torn event journal")
+                e = json.loads(line)
+                if e["run_id"] != run or e["task_id"] not in ids or ids[e["evaluation_index"]] != e["task_id"]:
+                    raise ValueError("Foreign event")
+                e.pop("protected_response", None)
+                if e["event"] == "span_finished" and e["kind"] == "node":
+                    events[e["task_id"]].append(e)
+                if e["event"] in {
+                    "task_started",
+                    "llm_call_started",
+                    "llm_call",
+                    "work_reserved",
+                    "http_result",
+                    "gate_result",
+                    "router_decision",
+                    "skipped_slot",
+                }:
+                    events[e["task_id"]].append(e)
+    for record in read_rows(source):
+        key = record["task_id"]
+        if (
+            key in terminals
+            or key not in ids
+            or key not in events
+            or record["run_id"] != run
+            or record["evaluation_index"] != ids.index(key)
+            or type(record["source_id"]) is not type(ids[0])
+            or record["source_id"] != key
+            or record["item"] != config["selected_items"][ids.index(key)]
+            or record["artifact_hash"] != digest(record["output_attempts"][-1])
+            or record["summary"]["final_code"] != record["output_attempts"][-1]["prediction"]
+        ):
+            raise ValueError("Duplicate or changed terminal result")
+        terminals[key] = record
+    source_hash = sha256(source) if source.exists() else None
+    if config:
+        signature = hashlib.sha256(
+            json.dumps([config["settings"], config["selected_items"]], sort_keys=True).encode()
+        ).hexdigest()
+    for grade in read_rows(path / "experiment.grades.jsonl"):
+        key = grade["task_id"]
+        if (
+            key not in terminals
+            or key in grades
+            or grade["signature"] != signature
+            or grade["source_sha256"] != source_hash
+            or grade["task_attempt_id"] != terminals[key]["task_attempt"]
+            or grade["artifact_hash"] != terminals[key]["artifact_hash"]
+        ):
+            raise ValueError("Stale or duplicate grade")
+        grades[key] = grade
+    replay = path / "experiment.replay.json"
+    if replay.exists():
+        report = json.loads(replay.read_text())
+        if report["source_sha256"] != source_hash:
+            raise ValueError("Stale replay")
+        seen = set()
+        for entry in report["grades"]:
+            if entry["submitted"]:
+                key = entry["item"]["task_id"]
+                if key in seen or key not in terminals or entry["item"] != terminals[key]["item"]:
+                    raise ValueError("Foreign or duplicate replay key")
+                seen.add(key)
+                grades[entry["item"]["task_id"]] = dict(
+                    score=entry["grade"],
+                    scorer_version=report["code_sha256"],
+                    scoring_seconds=entry.get("grading_elapsed_s"),
+                    diagnostic=entry.get("requires_fresh_inference"),
+                )
+        if seen != set(terminals):
+            raise ValueError("Missing submitted replay key")
+    for index, key in enumerate(ids):
+        record = terminals.get(key, {})
+        logs = events[key]
+        starts = [e for e in logs if e["event"] == "task_started"]
+        task = starts[-1] if starts else {}
+        if (
+            len({x["task_attempt"] for x in starts}) != len(starts)
+            or record
+            and record["task_attempt"] != task.get("task_attempt")
+        ):
+            raise ValueError("Missing task lineage")
+        sends, actors, gates, pending = physical(logs, profile.get("deployments", {}))
+        grade = grades.get(key, {})
+        outcome = grade.get("score", record.get("grade", {}))
+        failure = outcome.get("execution_error")
+        if any(
+            a["previous_attempt_id"] != (starts[i - 1]["task_attempt"] if i else None) for i, a in enumerate(starts)
+        ):
+            raise ValueError("Broken task attempt linkage")
+        status = (
+            "blocked"
+            if cell.get("blockers")
+            else "unsubmitted"
+            if not starts
+            else "interrupted"
+            if not record
+            else "timeout"
+            if failure == "timeout"
+            else "failed"
+            if failure
+            else "sealed"
+        )
+        resolved = type(outcome.get("correct")) is bool and not grade.get("diagnostic")
+        metric = cell["rule"]["primary_metric"]
+        score = outcome.get("f1") if metric == "all_task_f1" else int(bool(outcome.get("correct")))
+        early = record.get("summary", {}).get("final_route_action") == "early_exit"
+        elapsed = record.get("summary", {}).get("sample_wall_seconds") if len(starts) == 1 else None
+        pair = [
+            cell["rule"]["revision"],
+            cell["track"],
+            key,
+            cell["condition"],
+            cell["seed"],
+            cell["operating_point"],
+        ]
+        task_key = digest(pair)
+        for w in sends + gates:
+            w.update(
+                task_key=task_key,
+                run_id=run,
+                condition=cell["condition"],
+                track=cell["track"],
+                abandoned=w["task_attempt_id"] != record.get("task_attempt"),
+                cost_unit=(rates or {}).get("unit"),
+                charge_id=None,
+                batch_share=None,
+            )
+            if allocations and w["work_id"] in allocations:
+                deployment, charge, share, amount = allocations.pop(w["work_id"])
+                if deployment != w.get("deployment_id") or w["served_model"] != w["requested_model"]:
+                    raise ValueError("Unverified shared charge identity")
+                w.update(charge_id=charge, batch_share=share, cost=amount)
+            else:
+                w["cost"] = cost(w, rates)
+            w["missing_cost_reason"] = missing_cost_reason(w, rates)
+        for a in actors:
+            a.update(task_key=task_key, run_id=run)
+        active = {w["slot_id"] for w in sends if w["role_class"] == "worker"}
+        served = {w["served_model"] for w in sends if w["role_class"] == "worker" and w["served_model"]}
+        attempts = record.get("output_attempts", [])
+        charges = [w["cost"] for w in sends + gates]
+        priced = bool(record and charges) and None not in charges and not pending
+        single = [w for w in sends if w["task_attempt_id"] == task.get("task_attempt")]
+        spans = [(w["start_monotonic"], w["start_monotonic"] + w["elapsed_s"]) for w in single]
+        selected = record.get("task_attempt")
+        sample = next((s for s in record.get("spans", []) if s["name"] == "evaluation.sample"), None)
+        parent = (sample["start_monotonic_ns"] / 1e9, sample["finish_monotonic_ns"] / 1e9) if sample else None
+        row = dict(
+            run_id=run,
+            source_id=key,
+            evaluation_index=index,
+            task_key=task_key,
+            pair_key=pair,
+            task_attempt_id=selected or task.get("task_attempt"),
+            previous_attempt_id=task.get("previous_attempt_id"),
+            attempts=[s["task_attempt"] for s in starts],
+            submitted_at=starts[0]["timestamp"] if starts else None,
+            terminal_at=record.get("terminal_at"),
+            elapsed_s=elapsed,
+            status=status,
+            failure_class=failure,
+            stopping_reason=failure or record.get("execution", {}).get("final_node"),
+            early_exit=early,
+            planned_slots=task.get("planned_slots"),
+            active_slots=sorted(active),
+            failed_calls=sum(a["outcome"] != "ok" for a in actors),
+            distinct_workers=len(served),
+            collaboration="debate",
+            rounds=record.get("execution", {}).get("observed_rounds"),
+            skipped_slots=[e["slot_id"] for e in logs if e["event"] == "skipped_slot"],
+            observation_sha256=task.get("observation_sha256"),
+            pending_work=pending,
+            model_coverage=measure([1 if w["served_model"] is not None else None for w in sends], "sends"),
+            gate_executions=len(gates),
+            actor_executions=len(actors),
+            votes=sum(a["phase"] == "voting" for a in actors),
+            controllers=sum(a["role_class"] == "scheduler" for a in actors),
+            timing=intervals(spans, parent),
+            finalizers=sum(a["role"] in ("error_correction", "format_repair") for a in actors),
+            active_debate_slots=record.get("execution", {}).get("participating_workers", []),
+            track=cell["track"],
+            condition=cell["condition"],
+            metric=metric,
+            paired=False,
+            sensitive=key in cell["sensitivity_exclusions"],
+            admitted=bool(config) and not cell.get("blockers"),
+            submitted=bool(starts),
+            valid=False if failure else outcome.get("valid_answer"),
+            score=0 if failure else score if resolved else None,
+            exact_match=outcome.get("correct", False) if resolved else False if failure else None,
+            base_pass=outcome.get("evalplus_base_correct") if not failure else False,
+            grade_status="graded" if resolved else "method_failure" if failure else "unresolved",
+            complete=bool(outcome.get("valid_answer")) if resolved or failure else None,
+            extracted_answer_ref=[run, selected, "grade", "parsed_prediction"],
+            retry_policy_changed=grade.get("diagnostic", False),
+            output_attempt=len(attempts),
+            artifact_hash=record.get("artifact_hash"),
+            parser_version=config.get("settings", {}).get("adapter_sha256"),
+            reference_ref=[cell["rule"]["assets_sha256"], key],
+            prediction_ref=[run, selected, "output_attempts"],
+            retry_reason=[a["output_format_error"] for a in attempts[:-1]],
+            grading_elapsed_s=grade.get("scoring_seconds"),
+            scorer_version=grade.get("scorer_version"),
+            components_ref=[run, selected, "grade"],
+            cost=sum(charges) if priced else None,
+            history_hash=digest(
+                [
+                    [[g["phase"], g["agent_id"], g["decision"], g["action"]] for g in gates],
+                    sorted([w["role"], w["slot_id"], w["input_sha256"]] for w in sends),
+                ]
+            ),
+        )
+        if record and any(
+            cid not in {w["call_id"] for w in sends} for cid in (c["call_id"] for c in record["calls"])
+        ):
+            raise ValueError("Committed call missing physical evidence")
+        yield row, sends, actors, gates
+
+
+def export(root, campaign, rates_path=None):
+    rates = json.loads(Path(rates_path).read_text(), object_pairs_hook=unique_object) if rates_path else None
+    allocations = shared_charges(rates)
+    if rates:
+        numbers = [rates.get("classifier_per_second")]
+        for model in rates.get("models", {}).values():
+            numbers.extend(model.get(k) for k in ("per_input_token", "per_raw_output_token"))
+        if any(v is not None and (type(v) not in (int, float) or not math.isfinite(v) or v < 0) for v in numbers):
+            raise ValueError("Invalid local price")
+    tasks, work, actors, gates, originals = [], [], [], [], {}
+    for cell in campaign["cells"]:
+        directory = root / "las" / cell["track"] / cell["condition"]
+        for row, sends, executions, nonchat in reconstruct(directory, cell, rates, allocations):
+            tasks.append(row)
+            work.extend(sends)
+            actors.extend(executions)
+            gates.extend(nonchat)
+            if row["condition"] == "original":
+                originals[row["track"], row["source_id"]] = row
+    if allocations:
+        raise ValueError("Unknown work ID in shared charge")
+    if len({r["task_key"] for r in tasks}) != len(tasks) or len(tasks) != campaign["planned"]:
+        raise ValueError("Duplicate or missing planned key")
+    if len({w["work_id"] for w in work + gates}) != len(work) + len(gates):
+        raise ValueError("Duplicate physical work")
+    groups = defaultdict(list)
+    for row in tasks:
+        ref = originals.get((row["track"], row["source_id"]))
+        row["paired"] = bool(
+            ref
+            and ref["score"] is not None
+            and row["score"] is not None
+            and ref["observation_sha256"] == row["observation_sha256"]
+        )
+        row["history_changed"] = ref["history_hash"] != row["history_hash"] if row["paired"] else None
+        row["placement_only_eligible"] = bool(
+            row["paired"]
+            and not row["history_changed"]
+            and row["active_slots"] == ref["active_slots"]
+            and row["rounds"] == ref["rounds"]
+            and row["actor_executions"] == ref["actor_executions"]
+        )
+        groups[row["track"], row["condition"]].append(row)
+    summaries = []
+    for (track, condition), rows in groups.items():
+        primary = quality(rows)
+        eligible = [r for r in rows if not r["sensitive"]]
+        sensitivity = quality(eligible)
+        if not all(r["paired"] for r in eligible):
+            sensitivity["score"] = None
+        submitted = [r for r in rows if r["submitted"]]
+        costs = [r["cost"] for r in submitted]
+        complete = bool(submitted) and None not in costs
+        limits = campaign.get("hidden_limits")
+        constrained = None
+        if (
+            track.startswith("hiddenbench-")
+            and limits
+            and complete
+            and not primary["unresolved"]
+            and rates
+            and limits["unit"] == rates["unit"]
+            and limits["version"] == rates["version"]
+            and all(r["elapsed_s"] is not None for r in submitted)
+        ):
+            constrained = sum(
+                r["score"] == 1 and r["elapsed_s"] <= limits["seconds"] and r["cost"] <= limits["cost"]
+                for r in submitted
+            ) / len(submitted)
+        summaries.append(
+            dict(
+                track=track,
+                condition=condition,
+                metric=rows[0]["metric"],
+                **primary,
+                sensitivity=sensitivity,
+                constrained_accuracy=constrained,
+                cost=measure(costs, (rates or {}).get("unit")),
+                mean_cost=sum(costs) / len(costs) if complete else None,
+            )
+        )
+    report = dict(
+        experiment_id=campaign["experiment_id"],
+        cells=summaries,
+        chat=work_summary(work),
+        classifier=measure([g["elapsed_s"] for g in gates], "seconds"),
+        cost=measure([w["cost"] for w in work + gates], rates.get("unit") if rates else None),
+        logical_latency=measure(list({w["call_id"]: w["logical_elapsed_s"] for w in work}.values()), "seconds"),
+        actor_latency=measure([a["elapsed_s"] for a in actors], "seconds"),
+        pending_work=sum(len(t["pending_work"]) for t in tasks),
+        rate_version=rates.get("version") if rates else None,
+        cost_unit=rates.get("unit") if rates else None,
+        rate_hash=digest(rates) if rates else None,
+        latency_comparable=False,
+        gpu_seconds=None,
+    )
+    if report["pending_work"] or not rates or any(r["status"] == "interrupted" for r in tasks):
+        report["cost"].update(total=None, reason="incomplete valuation or unresolved work")
+    if report["pending_work"]:
+        for key in TOKENS:
+            report["chat"][key].update(total=None, reason="unresolved reservations")
+    directory = root / "analysis"
+    directory.mkdir(mode=0o700, exist_ok=True)
+
+    def save_rows(name, rows):
+        def write(path):
+            with path.open("wb") as stream:
+                for row in rows:
+                    stream.write(journals.json_line(row))
+
+        atomic_write(directory / name, write)
+
+    def rollups():
+        for field in (
+            "call_id",
+            "execution_id",
+            "agent_id",
+            "served_model",
+            "requested_model",
+            "task_key",
+            "track",
+            "condition",
+            "run_id",
+        ):
+            by_key = defaultdict(list)
+            for w in work:
+                by_key[w[field]].append(w)
+            for name, subset in by_key.items():
+                yield dict(
+                    grain=field,
+                    key=name,
+                    cost=measure([w["cost"] for w in subset], report["cost_unit"]),
+                    **work_summary(subset),
+                )
+
+    def table(path):
+        with path.open("w", newline="") as stream:
+            writer = csv.DictWriter(
+                stream,
+                fieldnames=list(dict.fromkeys(k for s in summaries for k, v in s.items() if not isinstance(v, dict))),
+                extrasaction="ignore",
+            )
+            writer.writeheader()
+            writer.writerows(summaries)
+
+    save_rows("tasks.jsonl", tasks)
+    save_rows("actors.jsonl", actors)
+    save_rows("requests.jsonl", work)
+    save_rows("classifier.jsonl", gates)
+    save_rows("rollups.jsonl", rollups())
+    atomic_write(directory / "summary.csv", table)
+    write_json(directory / "summary.json", report)

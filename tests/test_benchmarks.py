@@ -288,3 +288,43 @@ def test_isolated_grades_require_exact_typed_outputs(monkeypatch):
         monkeypatch.setattr(evaluation, "_invoke", lambda *args, row=bad: dict(base=suite, plus=row))
         with pytest.raises(RuntimeError, match="Inconsistent"):
             evaluation.grade_plus(task, "")
+
+
+def test_matched_natural_plan_release_rules():
+    calendar = dict(dataset="natural-plan-calendar", private={"golden_plan": "Monday, 9:00 - 9:30"})
+    result = grade(calendar, "Monday, 9:15 - 9:30 or Tuesday, 9:00 - 9:30")
+    assert result["correct"] and result["multiple_slots"] and result["off_grid"]
+    assert not result["strict_valid"]
+    assert not grade(calendar, "Monday, 9:30 - 10:00")["correct"]
+    assert not grade(calendar, "")["valid_answer"]
+    trip = dict(dataset="natural-plan-trip", private={"cities": "Rome**Paris", "durations": "3**4"})
+    answer = "Day 1-3: Visit Rome\nDay 3: Fly from Rome to Paris\nDay 3-6: Visit Paris"
+    assert grade(trip, answer)["structurally_valid"]
+    extended = grade(trip, answer + "\nDay 6: Fly from Paris to Oslo\nDay 6-7: Visit Oslo")
+    assert extended["correct"] and not extended["exact_plan_match"] and not extended["matches_horizon"]
+    assert not grade(trip, answer.replace("3-6", "3-7"))["correct"]
+    assert not grade(trip, "Paris")["valid_answer"]
+
+
+def test_matched_single_answers():
+    for value in ("1 or 2", "Final answer: 4 or 5", r"\boxed{1} and \boxed{2}"):
+        assert expression(value) is None
+    assert choice("J", "ABCDEFGHIJ") == "J"
+    assert choice("A\nAnswer: J", "ABCDEFGHIJ") is None
+    assert scoring.slot("Day 5 23:40-24:00") == 7180
+    assert scoring.slot("Day 5 23:40-00:00") is None
+    assert scoring.inspect_code("def f(): pass\ndef f(): pass", "f")[1]
+
+
+def test_matched_hidden_ids_are_integers(monkeypatch):
+    monkeypatch.setattr(benchmarks, "release", lambda _: (None, "hash"))
+    monkeypatch.setattr(benchmarks, "project", lambda *_: [benchmarks.task_row(1, "test", "A")])
+    monkeypatch.setitem(benchmarks.SIZES, "hiddenbench-hidden", 1)
+    with pytest.raises(ValueError, match="integer"):
+        benchmarks.load_tasks("hiddenbench-hidden", "test", limit=0, task_ids=["1"], native_loader=None)
+
+
+def test_evalplus_oracle_pin():
+    from las_mbpp.code_grader import prepare_plus
+    pytest.importorskip("evalplus.eval")
+    assert callable(prepare_plus())

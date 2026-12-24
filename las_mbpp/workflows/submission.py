@@ -11,7 +11,7 @@ from las_mbpp.evaluation import probe_grader
 from las_mbpp.experiment_report import call_metrics
 from las_mbpp.local_models import LocalChatClient, get_local_model
 from las_mbpp.prompts import evidence, worker_system
-from las_mbpp.scoring import ballot, grade, subprocess_grade, tally
+from las_mbpp.scoring import ballot, grade, stage_check, subprocess_grade
 from las_mbpp.telemetry import CURRENT, event, model_node
 
 
@@ -35,9 +35,16 @@ def select_tasks(args, splits, native_loader):
         raise ValueError("PRM800K requires MATH-500")
     if "test" in splits and len(splits) > 1 and args.dataset.startswith("masbench-"):
         raise ValueError("Cannot combine all difficulties with a subset")
-    return [load_tasks(args.dataset, split, limit=args.limit_per_split, task_ids=ids, native_loader=native_loader,
+    if getattr(args, "matched", None):
+        from las_mbpp.matched import bind_tasks, digest
+        if digest(ids) != args.matched["selection_sha256"] or splits != ["test"]:
+            raise ValueError("Wrong typed IDs or split")
+    batches = [load_tasks(args.dataset, split, limit=args.limit_per_split, task_ids=ids, native_loader=native_loader,
                        balanced=args.balanced_mmlu, vote_mode=args.vote_mode, math_grader=args.math_grader)
             for split in splits]
+    if getattr(args, "matched", None):
+        bind_tasks(args, batches[0])
+    return batches
 
 
 def probe_models(*pairs):
@@ -56,7 +63,10 @@ def configure_benchmark(run, args, settings, tasks, worker, router=None):
         if isinstance(client, LocalChatClient):
             model = settings[prefix + "model"]
             binding = get_local_model(model, client.registry)
-            settings[prefix + "binding"] = {**binding.manifest(), "timeout": client.timeout,
+            config = binding.manifest()
+            if getattr(args, "matched", None):
+                config.pop("endpoint")
+            settings[prefix + "binding"] = {**config, "timeout": client.timeout,
                                             "transport_attempts": client.attempts}
     dataset = args.dataset
     if dataset in SIZES:
@@ -89,14 +99,27 @@ def collect_votes(task, client, model, rows=None):
             if not prior:
                 continue  # A native early exit may leave part of the roster dormant.
         prompt = prior["agent_input"] if prior else task["description"] + evidence(task, agent, 0)
-        result = model_node(
-            client, f"vote_{phase}", name, model=task.get("debate_models", {}).get(agent, model),
-            system_prompt=worker_system(task) + "\n\nFor the ballot, reply with exactly one listed choice label and no explanation.",
-            user_prompt=prompt, ballot=prior["agent_output"] if prior else "",
-        )
-        eligible = result["ok"] and result["finish_reason"] != "length"
-        votes.append(dict(agent=agent, label=ballot(result["output_text"], task["options"]) if eligible else None,
-                          error=result["error"], call_id=result.get("_trace_call_id"),
+        previous = None
+        attempts = []
+        for ordinal in range(1, CURRENT.get().run.settings["format_retries"] + 2):
+            instruction = "For the ballot, reply with exactly one listed choice label and no explanation."
+            if previous:
+                instruction += " The prior format was invalid. Submit just the letter."
+            CURRENT.get().repair_of = previous
+            result = model_node(
+                client, f"vote_{phase}", name, model=task.get("debate_models", {}).get(agent, model),
+                system_prompt=worker_system(task) + "\n\n" + instruction,
+                user_prompt=prompt, ballot=prior["agent_output"] if prior else "",
+            )
+            CURRENT.get().repair_of = None
+            eligible = result["ok"] and result["finish_reason"] != "length"
+            label = ballot(result["output_text"], task["options"]) if eligible else None
+            previous = result.get("_trace_call_id")
+            attempts.append(dict(ordinal=ordinal, call_id=previous, label=label,
+                                 retry_reason="invalid_ballot" if eligible and not label else None))
+            if label or not eligible:
+                break
+        votes.append(dict(agent=agent, label=label, attempts=attempts, error=result["error"], call_id=previous,
                           timed_out=result.get("failure_category") == "timeout",
                           prior_call_id=prior["workflow_call_id"] if prior else None))
     return votes
@@ -107,34 +130,69 @@ def run_submission(pipeline, *, task, client, model, **kwargs):
         rows, final, code = pipeline(task=task, client=client, model=model, **kwargs)
         return rows, final, code, {}
     # The execution graph never receives labels, test cases, checker paths or feasibility rules.
-    public = {key: value for key, value in task.items() if key not in ("private", "checker")}
+    public = {k: task[k] for k in (
+        "dataset", "description", "function_name", "prompt_stub", "task_id", "split", "agents", "facts",
+        "options", "vote_mode", "evalplus", "days", "matched", "debate_models",
+    ) if k in task}
+    public["tests"] = []
     trace = CURRENT.get()
     if assignments := trace.run.settings.get("debate_models"):
         public["debate_models"] = {agent: assignments[agent] for agent in task.get("agents", "ABC")}
+    if "debate_models" in public:
+        mode = (trace.run.settings.get("matched") or {}).get("condition") or trace.run.settings.get("model_assignment")
+        event("worker_assignment", output_attempt=1, planned_model=model,
+              mode=mode, assigned=public["debate_models"])
     retries = trace.run.settings["format_retries"]
-    attempts, all_rows = [], []
+    trace.output_attempt = 1
+    started = time.perf_counter()
+    attempts, votes = [], {}
     voters = task.get("vote_mode") in ("measure", "strict")
+    if voters:
+        votes["pre"] = collect_votes(public, client, model)
+    rows, final, artifact = pipeline(task=public, client=client, model=model, **kwargs)
+    if voters:
+        votes["post"] = collect_votes(public, client, model, rows)
+    for row in rows:
+        row["output_attempt"] = 1
+    if task.get("matched"):
+        for row in rows:
+            event("transition", stage=row["stage_name"], stage_index=row["stage_index"],
+                  action=row.get("route_action"), agent=row["agent_name"])
+        for row in rows:
+            if row["stage_name"] == "debate_initial" and any(r["stage_name"] == "debate_final" for r in rows):
+                event("peer_message", message_id=row["workflow_call_id"], sender=row["agent_name"],
+                      recipients=[r["agent_name"] for r in rows if r["stage_name"] == "debate_final"
+                                  and r["agent_name"] != row["agent_name"]],
+                      content_ref=[row["stage_index"], "output_code"])
+    active = {r["agent_name"] for r in rows if r["stage_name"].startswith("debate_")}
+    for slot in task.get("agents", "ABC"):
+        if f"debate_agent_{slot}" not in active:
+            event("skipped_slot", slot_id=slot, reason="native_route", action=rows[-1].get("route_action"))
+    # Follow a reused candidate all the way to the worker that produced it.
+    source = rows[-1]
+    if source["stage_name"] == "final_output_unit":
+        source = next(r for r in rows if (r["stage_name"], r["agent_name"]) ==
+                      (source["route_source_stage"], source["route_source_agent"]))
+    if source["stage_name"] == "consensus":
+        source = next(r for r in rows if r["stage_name"] == "debate_final"
+                      and r["agent_name"] == f"debate_agent_{source['selected_agent']}")
+    producer = source["workflow_call_id"]
     for index in range(retries + 1):
         trace.output_attempt = index + 1
-        started = time.perf_counter()
-        if "debate_models" in public:
-            event("worker_assignment", output_attempt=index + 1, planned_model=model,
-                  mode=trace.run.settings["model_assignment"], assigned=public["debate_models"])
-        votes = {}
-        if voters:
-            votes["pre"] = collect_votes(public, client, model)
-        rows, final, artifact = pipeline(task=public, client=client, model=model, **kwargs)
-        reason = final.get("output_format_error")
-        if voters:
-            votes["post"] = collect_votes(public, client, model, rows)
-            if task["vote_mode"] == "strict":
-                post = votes["post"]
-                # A dormant LAS slot or a failed send cannot be fixed by regenerating the answer.
-                eligible = len(post) == len(task["agents"]) and not any(v["error"] for v in post)
-                reason = "incomplete_post_ballot" if eligible and not tally(task["agents"], post)["complete"] else None
-        for row in rows:
-            row["output_attempt"] = index + 1
-        all_rows.extend(rows)
+        if index:
+            started = time.perf_counter()
+            trace.repair_of = producer
+            response = model_node(
+                client, "format_repair", source["agent_name"], model=source["model"],
+                system_prompt=source["system_prompt"],
+                user_prompt=source["agent_input"] + "\nThe submission format was invalid. "
+                            "Return only the requested answer in the original public format.",
+            )
+            trace.repair_of = None
+            producer = response["_trace_call_id"]
+            final = stage_check(public, response["output_text"], "format_repair")
+            artifact = final["code"]
+        reason = final.get("output_format_error") if task.get("vote_mode") != "strict" else None
         calls = [call for backend in (client, kwargs.get("las_client")) if backend
                  for call in backend.calls if call.get("output_attempt") == index + 1]
         vote_errors = sum(bool(v["error"]) for group in votes.values() for v in group)
@@ -142,16 +200,20 @@ def run_submission(pipeline, *, task, client, model, **kwargs):
                   or any(row.get("api_error") for row in rows))
         retry = bool(reason and index < retries and not failed)
         snapshot = dict(index=index + 1, prediction=artifact, output_format_error=reason, retry_scheduled=retry,
-                        elapsed_seconds=time.perf_counter() - started, votes=votes, execution_error=failed,
-                        vote_errors=vote_errors, usage=call_metrics(calls), call_ids=[c["call_id"] for c in calls])
+                        producer_call_id=producer, elapsed_seconds=time.perf_counter() - started,
+                        votes=votes, execution_error=failed, vote_errors=vote_errors, usage=call_metrics(calls),
+                        call_ids=[c["call_id"] for c in calls])
         attempts.append(snapshot)
         event("output_attempt", **snapshot)
         if not retry:
             break
+    event("finalization", selected_call=producer, output_attempt=len(attempts), terminal_stage=rows[-1]["stage_name"],
+          reason="provider_error" if failed else reason or rows[-1].get("route_action") or "completed")
     if failed:
-        score = dict(correct=None, valid_answer=None, execution_error="provider_error")
-    elif task["dataset"] in PLUS_NAMES or task["dataset"] in SELECTED_GRADES:
+        failure = "timeout" if any(c.get("failure_category") == "timeout" for c in calls) else "provider_error"
+        score = dict(correct=None, valid_answer=None, execution_error=failure)
+    elif task.get("matched") or task["dataset"] in PLUS_NAMES or task["dataset"] in SELECTED_GRADES:
         score = dict(correct=None, valid_answer=None, evaluation_status="pending")
     else:
         score = grade(task, artifact, votes)
-    return all_rows, final, artifact, {"output_attempts": attempts, "score": score}
+    return rows, final, artifact, {"output_attempts": attempts, "score": score}

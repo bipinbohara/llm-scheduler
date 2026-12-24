@@ -83,8 +83,8 @@ class TaskTrace:
                 )
                 for start, finish in children:
                     if finish > cursor:
-                        covered += finish - max(start, cursor)
-                        cursor = finish
+                        covered += max(0, min(finish, tick) - max(start, cursor))
+                        cursor = min(finish, tick)
                 span["exclusive_seconds"] = max(0.0, span["inclusive_seconds"] - covered / 1e9)
             else:
                 span["exclusive_seconds"] = None
@@ -190,6 +190,13 @@ def http_request(request):
     index = len(call["http_attempts"]) + len(pending) + 1
     fields = {"call_id": call["call_id"], "attempt_id": uuid4().hex, "attempt_index": index,
               "method": request.method}
+    wire = request.extensions.get("las_work")
+    if wire:
+        prior = call.get("prior_work", []) + [s["attributes"] for s in call["http_attempts"]]
+        fields.update(wire, work_id=fields["attempt_id"], operation_id=call["call_id"],
+                      attempt_index=wire["ordinal"], owner="transport", fallback_of=None,
+                      predecessor=prior[-1]["work_id"] if prior else None)
+        trace.event("work_reserved", **fields)
     record = trace.begin("http.response_headers", "http_attempt", fields)
     # A retry can follow an exception before headers were received.
     pending[request] = record
@@ -211,7 +218,7 @@ def http_response(response):
     call["http_attempts"].append(record)
 
 
-def observe_http_result(started, usage):
+def observe_http_result(started, usage, **details):
     """Complete an individual transport attempt, including failures before headers."""
     context = CALL.get()
     if context is None:
@@ -223,8 +230,13 @@ def observe_http_result(started, usage):
     if not call["http_attempts"]:
         return
     fields = call["http_attempts"][-1]["attributes"]
-    fields.update(send_seconds=time.perf_counter() - started, provider_usage=usage or None)
-    trace.event("http_result", **fields)
+    if "send_seconds" in fields:
+        return
+    body = details.pop("response_body", None)
+    fields.update(send_seconds=time.perf_counter() - started, ended_at=now(), provider_usage=usage or None,
+                  **details)
+    # Keep body and measurement in one fsynced record. Never charge the wrapper too.
+    trace.event("http_result", **fields, protected_response=body)
 
 
 def finish_http_attempts(context):

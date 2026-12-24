@@ -49,3 +49,6 @@ include = ["las_mbpp*"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[tool.setuptools.package-data]
+las_mbpp = ["projections.json"]

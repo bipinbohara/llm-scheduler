@@ -179,3 +179,23 @@ def test_recover_incomplete_call_without_double_counting_attempts():
     assert work["known_input_tokens"] == 7 and work["known_output_tokens"] == 0
     assert work["measured_total_tokens"] is None
     assert events[1]["call"] == {"http_attempts": []}
+
+
+def test_matched_physical_coverage():
+    from las_mbpp.analysis import counters, intervals, totals
+
+    rows = [
+        counters({"raw_usage": dict(prompt_tokens=100, completion_tokens=30, total_tokens=130)}),
+        counters({"usage": dict(prompt_tokens=100, completion_tokens=30, total_tokens=130)}, "masrouter"),
+        counters(dict(input_tokens=100, output_tokens=30, total_tokens=130), "evorouter"),
+    ]
+    assert rows[0] == rows[1] == rows[2]
+    for row in rows:
+        summary = totals([row, counters({})])["raw_total_tokens"]
+        assert (summary["known"], summary["expected"], summary["observed"], summary["total"]) == (130, 2, 1, None)
+    assert counters({"raw_usage": dict(total_tokens=0)})["raw_total_tokens"] == 0
+    assert counters({"raw_usage": dict(prompt_tokens=100, completion_tokens=30)})["usage_source"] == "derived"
+    assert counters({"raw_usage": dict(prompt_tokens=100, completion_tokens=30, total_tokens=10)})["raw_total_tokens"] is None
+    assert counters({"raw_usage": dict(prompt_tokens=100, input_tokens=99, completion_tokens=30)})["usage_source"] == "conflict"
+    assert intervals([(0, 4), (2, 6)]) == dict(cumulative_s=8, occupied_s=6, overlap_s=2)
+    assert intervals([(0, 4), (2, 6)], (1, 7))["exclusive_s"] == 1

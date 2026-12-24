@@ -296,7 +296,8 @@ def save_table(root, table):
 
 def pilot(mode, root, samples):
     cells = grid()
-    require(len(cells) == len(set(cells)) == 96 and set(TRACKS) == set(SIZES), "Unexpected pilot grid")
+    # The sampled pilot keeps its original twelve tracks. The frozen grid lives in cli.matrix.
+    require(len(cells) == len(set(cells)) == 96 and set(TRACKS) <= SIZES.keys(), "Unexpected pilot grid")
     if mode == "dry-run":
         for arm, model, dataset in cells:
             print(arm, dataset, model or "native LAS", samples)
@@ -306,7 +307,7 @@ def pilot(mode, root, samples):
     if saved:
         samples = saved["samples"]
         require(saved["cells"] == [f"{a}/{d}" for a, _, d in cells], "Unexpected pilot grid")
-    require(type(samples) is int and 1 <= samples <= min(SIZES.values()), "Invalid pilot size")
+    require(type(samples) is int and 1 <= samples <= min(SIZES[t] for t in TRACKS), "Invalid pilot size")
     setup, snapshots = None, {}
     if mode == "verify":
         plan = saved
@@ -315,8 +316,11 @@ def pilot(mode, root, samples):
         load_env_file(config.get("env_file"))
         args = config["args"]
         require(args["llm_api"] == args["las_llm_api"] == "local", "Local LAS config required")
-        settings = {k: args[k] for k in ("model", "las_model", "llm_api", "las_llm_api", "max_tokens",
-                                         "las_max_tokens", "temperature", "las_temperature")}
+        settings = {k: args[k] for k in ("model", "las_model", "llm_api", "las_llm_api",
+                                         "temperature", "las_temperature")}
+        # Preserve the legacy sampled pilot's settings when the shared YAML omits limits.
+        for key in ("max_tokens", "las_max_tokens"):
+            settings[key] = args.get(key, 4096)
         settings.update(splits="test", task_concurrency=1, export_excel=True, heartbeat_seconds=10)
         plan = freeze(root, samples, settings, saved)
         print(f"Frozen {len(plan['selection'])} tracks in {root / 'manifest.json'}")
