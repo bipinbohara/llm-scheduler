@@ -31,7 +31,9 @@ from las_mbpp.benchmarks import SIZES, add_dataset_argument, generation_args, sa
 from las_mbpp.scoring import stage_check
 from las_mbpp.workflows.submission import configure_benchmark, probe_models, run_submission, select_tasks
 from las_mbpp.evaluation import run_native_evaluation
-from las_mbpp.local_models import BindingError, LocalChatClient, bindings, distinct_workers, get_local_model, positive_int
+from las_mbpp.local_models import (
+    BindingError, LocalChatClient, UncertainDelivery, bindings, distinct_workers, get_local_model, positive_int,
+)
 from las_mbpp.telemetry import HTTP_HOOKS, event, model_node, observe, submit
 from las_mbpp.run_artifacts import RunArtifacts, TracedClient, add_run_arguments, public_url, url_secrets
 from las_mbpp.prompts import (  # noqa: E402
@@ -1175,7 +1177,7 @@ def _parallel_calls(
             req = requests[agent]
             try:
                 results[agent] = fut.result()
-            except BindingError:
+            except (BindingError, UncertainDelivery):
                 raise
             except Exception as exc:  # noqa: BLE001
                 est_input = _estimate_tokens(req["system_prompt"]) + _estimate_tokens(req["user_prompt"])

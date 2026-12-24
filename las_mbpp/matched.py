@@ -194,7 +194,7 @@ def profile(contract, cohort, track, ids, condition, seed, operating_point):
         controller_scope="fixed LAS, primary worker A revises",
         tools="text-only-v1",
         concurrency=1,
-        warmup="identity probes only",
+        warmup="identity and long-prompt probes",
         read_timeout_s=300,
         native_worker=WORKER,
         scheduler=SCHEDULER,
