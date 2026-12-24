@@ -1,0 +1,14 @@
+[
+  ["majority",3,[[0,"B"],[1,"B"],[2,"C"]],true,true],
+  ["minority",3,[[0,"C"],[1,"B"],[2,"A"]],true,false],
+  ["tie",4,[[0,"C"],[1,"B"],[2,"B"],[3,"C"]],true,false],
+  ["missing",3,[[0,"B"],[1,"B"]],false,false],
+  ["duplicate",3,[[0,"B"],[1,"B"],[2,"B"],[2,"B"]],false,false],
+  ["extra",3,[[0,"B"],[1,"B"],[2,"B"],[3,"C"]],false,false],
+  ["substitute",3,[[0,"B"],[1,"B"],[3,"B"]],false,false],
+  ["empty",3,[],false,false],
+  ["invalid",3,[[0,"B"],[1,"B"],[2,""]],false,false],
+  ["conflicting",3,[[0,"B"],[1,"B"],[2,"Final Answer: B\nAlternative: C"]],false,false],
+  ["unanimous_wrapped",3,[[0,"<answer>B</answer>"],[1,"draft</think>B"],[2,"(b)"]],true,true],
+  ["order",3,[[2,"A"],[0,"B"],[1,"B"]],true,true]
+]

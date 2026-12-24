@@ -47,6 +47,10 @@ class Gate:
 
 @pytest.fixture
 def wire(monkeypatch):
+    return scripted_wire(monkeypatch)
+
+
+def scripted_wire(monkeypatch):
     sent = []
     state = SimpleNamespace(sent=sent, answer="A", action="refinement", statuses=[], responses=[], fail=None)
     for spec in LOCAL_MODELS.values():
@@ -1397,3 +1401,142 @@ def test_finished_campaign_requires_every_unblocked_key(tmp_path, wire, monkeypa
     root, report = fixture_campaign(tmp_path, wire, monkeypatch)
     with pytest.raises(ValueError, match="Missing terminal task"):
         analysis.export(root, dict(report, status="finished"))
+
+
+def test_common_c11_workflows(tmp_path):
+    import subprocess
+    import sys
+
+    report = tmp_path / "workflow.json"
+    subprocess.run([sys.executable, "-B", "tests/c11/workflow.py", "--driver", "tests/c11_driver.py",
+                    "--json", str(report)], cwd=Path(__file__).resolve().parents[1], check=True)
+    result = json.loads(report.read_text())
+    assert result["passed"] == result["total"] == 31 and not result["failures"]
+
+
+@pytest.mark.parametrize("dataset", ["hiddenbench-hidden", "hiddenbench-full"])
+def test_c11_strict_post_only_and_replay(dataset, tmp_path, monkeypatch, wire):
+    from c11_driver import campaign
+    from las_mbpp.choice_policy import POLICY
+
+    root, report, _, _ = campaign(tmp_path, wire, monkeypatch, dict(
+        mode="ballot", options="ABCD", private_key="B", responses=[]))
+    cell = report["cells"][0]
+    cell["track"] = dataset
+    if dataset.endswith("full"):
+        cell["rule"]["primary_metric"] = "full_information_strict_majority"
+    report["tracks"] = {dataset: dict(release_hash="fixture")}
+    task = las.select_tasks(None)[0][0]
+    task["dataset"] = dataset
+    task["private_marker"] = "reference-marker"
+
+    def edit(payload, reply):
+        stage, agent, _ = wire.sent[-1]
+        if stage == "vote_post" and agent != "debate_agent_C":
+            reply["choices"][0]["message"]["content"] = " <answer>b</answer>\r\n"
+
+    wire.edit_reply = edit
+    matrix.execute(report, root, tmp_path / "gate")
+    path = matrix.cell_path(root, cell)
+    original = (path / "experiment.tasks.jsonl").read_bytes()
+    before = len(wire.sent)
+    matrix.execute(report, root, tmp_path / "gate", replay=True)
+    replay = json.loads((path / "experiment.replay.json").read_text())
+    entry, = replay["grades"]
+    assert replay["choice_policy"] == replay["original_choice_policy"] == POLICY
+    assert not entry["grade_changed"] and not entry["requires_fresh_inference"]
+    assert not entry["grade"]["coordinator_correct"] and entry["grade"]["correct"]
+    votes = entry["grade"]["vote_outcomes"]
+    assert not votes["pre"]["strict_majority"]
+    assert votes["post"]["complete"] and votes["post"]["correct_votes"] == 2
+    assert len(wire.sent) == before and (path / "experiment.tasks.jsonl").read_bytes() == original
+    assert "reference-marker" not in json.dumps(wire.sent)
+    assert [a for s, a, _ in wire.sent if s == "vote_post"] == [f"debate_agent_{a}" for a in "ABC"]
+    analysis.export(root, report)
+    row, = analysis.read_rows(root / "analysis/tasks.jsonl")
+    assert row["choice_policy"] == POLICY and row["score"] == 1
+    assert row["option_labels"] == list("ABCD")
+    assert row["response_sha256"] == json.loads(original)["output_attempts"][-1]["response_sha256"]
+    # A previously accepted third vote now needs a repair. Even a two-vote
+    # majority cannot stand in for a missing post-voter.
+    old = scoring.ballot_result
+    monkeypatch.setattr(scoring, "ballot_result",
+                        lambda raw, opts: (None, False) if raw == "A" else old(raw, opts))
+    matrix.execute(report, root, tmp_path / "gate", replay=True)
+    changed, = json.loads((path / "experiment.replay.json").read_text())["grades"]
+    assert changed["retry_path_changed"] and changed["requires_fresh_inference"]
+    assert changed["grade"]["correct"] is None and len(wire.sent) == before
+
+
+@pytest.mark.parametrize("responses,retry,gate", [
+    (["?", "B / C", "B"], True, False),  # previously accepted repair is unreachable
+    (["?", "?", "B / C"], False, False),  # conflict on last attempt, no fourth send
+    (["Final Answer: B\nAlternative: C"], False, True),  # unchanged stop, changed gate signal
+])
+def test_c11_replay_reachable_history(tmp_path, monkeypatch, wire, responses, retry, gate):
+    from c11_driver import campaign
+    from las_mbpp.validation_history import inspect_history
+
+    root, report, path, _ = campaign(tmp_path, wire, monkeypatch, dict(
+        mode="answer", options="ABCD", private_key="B", responses=responses))
+    with monkeypatch.context() as legacy:
+        legacy.setattr(scoring, "choice_result", scoring._legacy_choice_result)
+        matrix.execute(report, root, tmp_path / "gate")
+    files = [path / f"experiment.{name}.jsonl" for name in ("tasks", "grades")]
+    original = [f.read_bytes() for f in files]
+    before = len(wire.sent)
+    matrix.execute(report, root, tmp_path / "gate", replay=True)
+    replay = json.loads((path / "experiment.replay.json").read_text())
+    item, = replay["grades"]
+    assert item["public_decision_changed"]
+    assert item["retry_path_changed"] is retry and item["suppressed_repair"] is retry
+    assert item["gate_path_changed"] is gate and item["requires_fresh_inference"] is gate
+    assert len(wire.sent) == before and [f.read_bytes() for f in files] == original
+    analysis.export(root, report)
+    row, = analysis.read_rows(root / "analysis/tasks.jsonl")
+    assert row["gate_path_changed"] is gate and row["retry_policy_changed"] is retry
+    if retry or gate:
+        assert json.loads(original[1])["score"]["correct"]
+        assert item["grade"]["correct"] is None and row["score"] is None
+        assert replay["diagnostic_only"] and replay["metrics"]["complete_score"] is None
+    else:
+        assert item["grade"]["correct"] is False and row["score"] == 0
+    record = json.loads(original[0])
+    task = las.select_tasks(None)[0][0]
+    producer = record["output_attempts"][0]["producer_call_id"]
+    call = next(c for c in record["calls"] if c["call_id"] == producer)
+    call["response"] += "!"
+    with pytest.raises(ValueError, match="digest"):
+        inspect_history(task, record)
+    del call["response"]
+    assert inspect_history(task, record)[0]["missing_evidence"]
+
+
+@pytest.mark.parametrize("finish", ["length", "max_tokens", "max_output_tokens", "timeout"])
+def test_c11_incomplete_response_is_not_a_vote_or_answer(finish, wire):
+    wire.answer = "A"
+    wire.action = "early_exit"
+
+    def edit(payload, reply):
+        if wire.sent[-1][0] in ("debate_initial", "vote_post"):
+            reply["choices"][0]["finish_reason"] = finish
+
+    def late(stage, agent):
+        if stage in ("debate_initial", "vote_post"):
+            # Connection timeouts have known delivery status. Read timeouts
+            # require reconciliation and are covered by the dispatch tests.
+            raise httpx.ConnectTimeout("fixture")
+
+    if finish == "timeout":
+        wire.fail = late
+    else:
+        wire.edit_reply = edit
+    task, _ = sample("mmlu")
+    result, _ = invoke(task, Gate(1), "original")
+    assert result[3]["score"]["execution_error"] == ("timeout" if finish == "timeout" else "provider_error")
+    assert len(result[3]["output_attempts"]) == 1
+    task, _ = sample("hiddenbench-hidden")
+    result, _ = invoke(task, Gate(1), "original")
+    group = result[3]["output_attempts"][0]["votes"]["post"]
+    assert group and all(v["label"] is None for v in group)
+    assert not scoring.tally(task["agents"], group, "A")["strict_majority"]

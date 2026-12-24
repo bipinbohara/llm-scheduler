@@ -1,0 +1,3436 @@
+{
+  "policy": "c11-choice-v1.0.0",
+  "source_sha256": "a05f238a35da9ffec8b0220f185446113c09ddc83ad241e95b20d0f3cbb61441",
+  "profiles": {
+    "mmlu": "ABCD",
+    "medxpertqa-text": "ABCDEFGHIJ"
+  },
+  "cases": [
+    {
+      "id": 1,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "I choose A\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "A or C\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "A/B\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "**Option A**\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "1. A\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "sources": [
+        "EvoRouter",
+        "LLM-as-Scheduler"
+      ],
+      "text": "My answer is C\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "sources": [
+        "EvoRouter",
+        "LLM-as-Scheduler"
+      ],
+      "text": ">A\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 8,
+      "sources": [
+        "EvoRouter",
+        "LLM-as-Scheduler"
+      ],
+      "text": "<answer>A</answer>\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 9,
+      "sources": [
+        "EvoRouter",
+        "LLM-as-Scheduler"
+      ],
+      "text": "C and D\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 10,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "I select (A).\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 11,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Option A is unlikely.\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 12,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "**A.**\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 13,
+      "sources": [
+        "EvoRouter",
+        "LLM-as-Scheduler"
+      ],
+      "text": "(A) .\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 14,
+      "sources": [
+        "EvoRouter",
+        "LLM-as-Scheduler"
+      ],
+      "text": "A:\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 15,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "A!\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 16,
+      "sources": [
+        "EvoRouter",
+        "LLM-as-Scheduler"
+      ],
+      "text": "(A)?\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 17,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "- B)\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 18,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "__C.__\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 19,
+      "sources": [
+        "EvoRouter",
+        "LLM-as-Scheduler"
+      ],
+      "text": "A。\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "`B.`\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 21,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "\\boxed{A} !\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 22,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: B\n**(C)!**",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 23,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "A. This is background.\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 24,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "A",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "A",
+          "ballot": "A"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "A",
+          "ballot": "A"
+        }
+      }
+    },
+    {
+      "id": 25,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "(b)",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 26,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "(E)",
+      "expected": {
+        "mmlu": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "malformed"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "E",
+          "ballot": "E"
+        }
+      }
+    },
+    {
+      "id": 27,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "",
+      "expected": {
+        "mmlu": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "malformed"
+        },
+        "medxpertqa-text": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "malformed"
+        }
+      }
+    },
+    {
+      "id": 28,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "A.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "malformed"
+        },
+        "medxpertqa-text": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "malformed"
+        }
+      }
+    },
+    {
+      "id": 29,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "B / C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "invalid",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "invalid",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 30,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "A is implausible.\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 31,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Answer: (B)",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 32,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final choice: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 33,
+      "sources": [
+        "EvoRouter",
+        "LLM-as-Scheduler"
+      ],
+      "text": "A.\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 34,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: B\n(C).",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 35,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "A)\nAnswer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 36,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Answer: B\n**C**",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 37,
+      "sources": [
+        "EvoRouter",
+        "MASRubric"
+      ],
+      "text": "Final Answer: B\nChoice: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 38,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Answer: B\nB",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 39,
+      "sources": [
+        "EvoRouter",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\n\\boxed{A}",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 40,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "A\nAnswer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 41,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Answer: B\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 42,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: (D)\nA is unlikely.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "D",
+          "ballot": "D"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "D",
+          "ballot": "D"
+        }
+      }
+    },
+    {
+      "id": 43,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "<answer>C</answer>",
+      "expected": {
+        "mmlu": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 44,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "<think>maybe A</think>B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 45,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "notes</think><answer>D</answer>",
+      "expected": {
+        "mmlu": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "D"
+        },
+        "medxpertqa-text": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "D"
+        }
+      }
+    },
+    {
+      "id": 46,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "<think>A</think>B</think>C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "malformed"
+        },
+        "medxpertqa-text": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "malformed"
+        }
+      }
+    },
+    {
+      "id": 47,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "<think>A",
+      "expected": {
+        "mmlu": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "malformed"
+        },
+        "medxpertqa-text": {
+          "audit_category": "invalid",
+          "answer": "malformed",
+          "ballot": "malformed"
+        }
+      }
+    },
+    {
+      "id": 48,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "<answer>A</answer><answer>B</answer>",
+      "expected": {
+        "mmlu": {
+          "audit_category": "invalid",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "invalid",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 49,
+      "sources": [
+        "EvoRouter",
+        "MASRouter-v2",
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nC",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 50,
+      "sources": [
+        "EvoRouter",
+        "MASRouter-v2",
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: C\nC",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 51,
+      "sources": [
+        "EvoRouter",
+        "MASRouter-v2",
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nC!",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 52,
+      "sources": [
+        "EvoRouter",
+        "MASRouter-v2",
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: C\nC!",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 53,
+      "sources": [
+        "EvoRouter",
+        "MASRouter-v2",
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\n- C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 54,
+      "sources": [
+        "EvoRouter",
+        "MASRouter-v2",
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: C\n- C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 55,
+      "sources": [
+        "EvoRouter",
+        "MASRouter-v2",
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nAnswer C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 56,
+      "sources": [
+        "EvoRouter",
+        "MASRouter-v2",
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: C\nAnswer C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 57,
+      "sources": [
+        "EvoRouter",
+        "MASRouter-v2",
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nI choose option C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 58,
+      "sources": [
+        "EvoRouter",
+        "MASRouter-v2",
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: C\nI choose option C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 59,
+      "sources": [
+        "EvoRouter",
+        "MASRouter-v2",
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nC is my final answer.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 60,
+      "sources": [
+        "EvoRouter",
+        "MASRouter-v2",
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: C\nC is my final answer.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 61,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: B\nI choose C because it is correct.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 62,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: C\nI choose C because it is correct.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 63,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: B\nI select option C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 64,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: C\nI select option C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 65,
+      "sources": [
+        "EvoRouter",
+        "MASRubric"
+      ],
+      "text": "Final Answer: B\nFinal answer：C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 66,
+      "sources": [
+        "EvoRouter",
+        "MASRubric"
+      ],
+      "text": "Final Answer: C\nFinal answer：C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 67,
+      "sources": [
+        "EvoRouter",
+        "MASRubric"
+      ],
+      "text": "Final Answer: B\nFinal answer - C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 68,
+      "sources": [
+        "EvoRouter",
+        "MASRubric"
+      ],
+      "text": "Final Answer: C\nFinal answer - C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 69,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: B\nMy answer is (C).",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 70,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: C\nMy answer is (C).",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 71,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: B\nI would pick option C!",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 72,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: C\nI would pick option C!",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 73,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: B\nOption C is the correct answer.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 74,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: C\nOption C is the correct answer.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 75,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: C\nI choose A or C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 76,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "Final Answer: C\nI choose C or (C).",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 77,
+      "sources": [
+        "EvoRouter"
+      ],
+      "text": "C is unlikely.\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 78,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nA",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 79,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "A\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 80,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nA.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 81,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nA)",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 82,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "A)\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 83,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\n(a).",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 84,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "(a).\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 85,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\n**A**",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 86,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "**A**\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 87,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "\\boxed{A}\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 88,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nChoice: A",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 89,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Choice: A\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 90,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nOption A is my answer",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 91,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Option A is my answer\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 92,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nAnswer: A",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 93,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Answer: A\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 94,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nFinal choice: A",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 95,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final choice: A\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 96,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\n<answer>A</answer>",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 97,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nA or B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 98,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "A or B\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 99,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\n>A",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 100,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nC and D",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 101,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\n(A) .",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 102,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nA:",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 103,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\n(A)?",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 104,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nA。",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 105,
+      "sources": [
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "C\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 106,
+      "sources": [
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "C!\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 107,
+      "sources": [
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "- C\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 108,
+      "sources": [
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Answer C\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 109,
+      "sources": [
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "I choose option C.\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 110,
+      "sources": [
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "C is my final answer.\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 111,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Choice: C\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 112,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: C\nChoice: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 113,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: B\n**Answer: C**",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 114,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "**Answer: C**\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 115,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: C\n**Answer: C**",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 116,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: B\nAlternative: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 117,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Alternative: C\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 118,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: C\nAlternative: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 119,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final answer - C\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 120,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final answer：C\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 121,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: B\nFinal choice = C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 122,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final choice = C\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 123,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: C\nFinal choice = C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 124,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: B\nMy answer is C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 125,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "My answer is C.\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 126,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: C\nMy answer is C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 127,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: B\nI select C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 128,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "I select C.\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 129,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: C\nI select C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 130,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: B\n• (c)",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 131,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "• (c)\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 132,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: C\n• (c)",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 133,
+      "sources": [
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\n1. C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 134,
+      "sources": [
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "1. C\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 135,
+      "sources": [
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: C\n1. C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 136,
+      "sources": [
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nI choose C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 137,
+      "sources": [
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "I choose C.\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 138,
+      "sources": [
+        "MASRubric",
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: C\nI choose C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 139,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: B\nC .",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 140,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "C .\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 141,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: C\nC .",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 142,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: B\n(C) .",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 143,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "(C) .\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 144,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: C\n(C) .",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 145,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: B\nC )",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 146,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "C )\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 147,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: C\nC )",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 148,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: B\nI choose option C !",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 149,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "I choose option C !\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 150,
+      "sources": [
+        "MASRubric"
+      ],
+      "text": "Final Answer: C\nI choose option C !",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 151,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "C\nFinal Answer: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 152,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "C!\nFinal Answer: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 153,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "- C\nFinal Answer: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 154,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Answer C\nFinal Answer: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 155,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "I choose option C.\nFinal Answer: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 156,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "C is my final answer.\nFinal Answer: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 157,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nMy final answer is C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 158,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "My final answer is C.\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 159,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: C\nMy final answer is C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 160,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "My final answer is C.\nFinal Answer: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 161,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "I choose C.\nFinal Answer: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 162,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nMy answer is C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 163,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: C\nMy answer is C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 164,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "My answer is C\nFinal Answer: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 165,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "1. C\nFinal Answer: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 166,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: B\nAnswer: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 167,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Answer: C\nFinal Answer: B",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 168,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Final Answer: C\nAnswer: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 169,
+      "sources": [
+        "LLM-as-Scheduler"
+      ],
+      "text": "Answer: C\nFinal Answer: C",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "C",
+          "ballot": "C"
+        }
+      }
+    },
+    {
+      "id": 170,
+      "sources": [
+        "Additional control"
+      ],
+      "text": "Final Answer: B\nC is wrong.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 171,
+      "sources": [
+        "Additional control"
+      ],
+      "text": "Final Answer: B\nI am sure.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 172,
+      "sources": [
+        "Additional control"
+      ],
+      "text": "Final Answer: B\nC is not the correct answer.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 173,
+      "sources": [
+        "Additional control"
+      ],
+      "text": "Final Answer: B\nI ruled out C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        },
+        "medxpertqa-text": {
+          "audit_category": "valid",
+          "answer": "B",
+          "ballot": "B"
+        }
+      }
+    },
+    {
+      "id": 174,
+      "sources": [
+        "Additional control"
+      ],
+      "text": "Final Answer: B\nI choose C instead.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 175,
+      "sources": [
+        "Additional control"
+      ],
+      "text": "Final Answer: B\nI choose B. I choose C.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 176,
+      "sources": [
+        "Additional control"
+      ],
+      "text": "Final Answer: B\nMy final answer is C instead.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    },
+    {
+      "id": 177,
+      "sources": [
+        "Additional control"
+      ],
+      "text": "Final Answer: B\nI select option C instead.",
+      "expected": {
+        "mmlu": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        },
+        "medxpertqa-text": {
+          "audit_category": "conflict",
+          "answer": "conflict",
+          "ballot": "conflict"
+        }
+      }
+    }
+  ]
+}

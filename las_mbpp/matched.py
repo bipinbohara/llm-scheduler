@@ -6,6 +6,7 @@ import os
 from collections import Counter
 from pathlib import Path
 
+from las_mbpp import choice_policy
 from las_mbpp.benchmarks import PLUS_NAMES, dataset_name
 from las_mbpp.local_models import LOCAL_MODELS, BindingError, distinct_workers, unique_object
 
@@ -154,6 +155,11 @@ def bind_tasks(args, rows):
     if projected_hash(rows) != expected:
         raise ValueError("Release, question, observation or reference drift")
     for row in rows:
+        if args.dataset in choice_policy.TRACKS:
+            labels = choice_policy.allowed(row["options"])
+            key = row["private"]["label"] if args.dataset in choice_policy.ANSWERS else row["private"]
+            if key not in labels:
+                raise ValueError("Invalid choice reference")
         roster = row.get("agents", list("ABC"))
         row.update(
             matched=True,
@@ -167,6 +173,7 @@ def profile(contract, cohort, track, ids, condition, seed, operating_point):
     rule = contract["tracks"][track]
     return dict(
         protocol=PROTOCOL,
+        choice_policy=choice_policy.POLICY if dataset_name(track) in choice_policy.TRACKS else None,
         project="LLM-as-Scheduler",
         method_variant="trained-las-text-only",
         gate_application="code/public-format-signal"
@@ -253,7 +260,8 @@ def check_child(args):
     ):
         raise ValueError("Incompatible matched child configuration")
     if not args.grade_only and (
-        os.getenv("LAS_WORKER_ATTEMPTS", "3") != "3"
+        args.dataset in choice_policy.TRACKS and p.get("choice_policy", choice_policy.POLICY) != choice_policy.POLICY
+        or os.getenv("LAS_WORKER_ATTEMPTS", "3") != "3"
         or float(os.getenv("LAS_WORKER_TIMEOUT", "300")) != 300
         or os.getenv("LAS_WORKER_MODE", "local") != "local"
     ):

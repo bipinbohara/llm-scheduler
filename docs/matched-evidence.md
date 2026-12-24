@@ -1,5 +1,31 @@
 # LAS matched profile evidence
 
+## Common choice policy after PR #9
+
+The shared policy is `c11-choice-v1.0.0`. The [production parser](../las_mbpp/choice_policy.py) uses the kit's pure decision functions. Private scoring, strict post-vote tallying, retry ownership, submission sealing and replay use the Scheduler implementation. Non-matched profiles retain their previous answer and ballot grammar. The cohort and release pins are unchanged.
+
+| Shared suite | `run-local` at `69452c6` | Required result |
+|---|---:|---:|
+| 177 raw answers and ballots across two option sets | 332/354 | 354/354 |
+| Additional grammar and boundary cases | 17/28 | 28/28 |
+| Complete post-voter rosters and strict majority | 11/12 | 12/12 |
+| Native workflow scenarios | No native driver | 31/31 |
+
+The original discrepancies were examples 8, 29, 48, 62, 67, 71, 73, 76, 116, 117 and 119 on both tracks, guards G01, G04, G06, G10–13, G19, G22 and G25–26, and roster `conflicting`. Examples 29 and 48 now stop immediately as conflicts. A malformed field can be repaired only within the owner's remaining allowance of three total attempts. One legal answer ends the operation even when it is wrong. Only ballot parsing accepts the bounded reasoning and answer wrappers in examples 43–45.
+
+Run from the checkout root in the [offline environment](matched-local.md#setup). The [local test kit](../tests/c11/) contains the unmodified fixtures, adapter and runners. The verifier checks the SHA-256 pins before scoring. The frozen `choices.json` digest is `9dfe6c0cfff1089b0efd0632a98485f43856fb7b43838fa1067427f8827829ca`.
+
+```bash
+out=$(mktemp -d)
+python -B tests/c11/verify.py --project LLM-as-Scheduler --repo "$PWD" --json "$out/panel.json"
+python -B tests/c11/workflow.py --driver tests/c11_driver.py --json "$out/workflow.json"
+LAS_TEST_TRAINED_GATE="$GATE" python -m pytest -q
+```
+
+The [driver](../tests/c11_driver.py) intercepts HTTP requests and prohibits live socket connections. Its 17 submission scenarios run the LAS graph with scripted workers, a fixture gate and temporary native journals. Restart scenarios interrupt after a durable decision and reopen the run. Eight historical events use the production replay decision function. Three regrades cover repeatability, tampering and evaluator recovery. Three summaries exercise native admission and conditional accuracy. These controls measure conformance. Model accuracy requires separate inference runs.
+
+The matched tests also check validator changes after exhaustion, unavailable history, a previously successful repair that is no longer reachable, post-vote selection for Hidden and Full, and the difference between connection timeouts and uncertain delivery. See [historical comparisons](matched-local.md#replaying-earlier-campaigns) before combining evidence across versions.
+
 ## Trained gate, answer agreement and token coverage after PR #8
 
 | Control | Regression cases | Acceptance evidence |
