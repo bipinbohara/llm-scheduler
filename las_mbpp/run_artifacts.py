@@ -28,7 +28,7 @@ from las_mbpp.matched import digest as artifact_digest
 from las_mbpp.experiment_report import (
     benchmark_metrics, call_metrics, chrome_trace, excel_cell, summarize, uncommitted_work, workbook,
 )
-from las_mbpp.local_models import LOCAL_MODELS, BindingError, positive_int
+from las_mbpp.local_models import LOCAL_MODELS, BindingError, UncertainDelivery, positive_int
 from las_mbpp.telemetry import CALL, CURRENT, NODE, PARENT, TaskTrace, finish_http_attempts, span
 
 
@@ -214,6 +214,9 @@ class TracedClient:
                 response = self.client.call(**request)
             except BindingError as exc:
                 call.update(error=str(exc), ok=False, failure_category="model_binding", **exc.observation)
+                raise
+            except UncertainDelivery as exc:
+                call.update(error=str(exc), ok=False, failure_category="delivery_unknown")
                 raise
             except BaseException as exc:
                 call.update(error=f"{type(exc).__name__}: {exc}", ok=False,

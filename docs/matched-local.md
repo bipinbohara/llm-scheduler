@@ -29,34 +29,46 @@ export LAS_EVALPLUS_IMAGE="$(env -u LAS_OFFLINE python -c 'from las_mbpp.evaluat
 python -m pytest -q
 ```
 
-For local deployment supply the six environment prefixes in `las_mbpp/local_models.py` with suffix `_BASE_URL` and optional `_API_KEY`. Alternatively set `LAS_WORKERS` to a protected JSON file mapping six unique aliases to objects with `model` (the exact full ID), `base_url` (private IP literal including the API prefix), and optionally `api_key_env`, `revision`, `template_sha256`, `precision`, `context` and `enforced_limit`. Never put keys in URLs. The deployment ID hashes the endpoint, model and declared metadata. Model echo checks cannot authenticate a server's weights.
+For local deployment supply the six environment prefixes in `las_mbpp/local_models.py` with suffix `_BASE_URL` and optional `_API_KEY`. Alternatively set `LAS_WORKERS` to a protected JSON file mapping six unique aliases to objects with `model` (the exact full ID), `base_url` (private IP literal including the API prefix), and optionally `api_key_env`, `revision`, `template_sha256`, `precision`, `context`, `enforced_limit` and `load` (a description of concurrent server load). Never put keys in URLs. The deployment ID hashes the endpoint, model and declared metadata. Model echo checks cannot authenticate a server's weights.
 
 ## Offline preparation
 
 ```bash
 out=$(mktemp -d)
+mkdir -p results
+pilot_root=$(mktemp -d "$PWD/results/las-pilot.XXXXXXXX")
 python -m las_mbpp.cli.matrix plan --requirements "$R" --cohort pilot > "$out/pilot-plan.json"
 python -m las_mbpp.cli.matrix plan --requirements "$R" --cohort study > "$out/study-plan.json"
-python -m las_mbpp.cli.matrix preflight --requirements "$R" --gate "$GATE" --cohort pilot > "$out/pilot-check.json"
+python -m las_mbpp.cli.matrix preflight --requirements "$R" --gate "$GATE" --root "$pilot_root" --cohort pilot > "$out/pilot-check.json"
 python -m las_mbpp.cli.matrix preflight --requirements "$R" --gate "$GATE" --cohort study > "$out/study-check.json"
 ```
 
-Preflight exits 1 with a JSON report when cells are blocked. It constructs the native CLI, loads the selected release once per track, checks synthetic graders, and runs local gate checks. There are no endpoint probes in this step. The 112 cells have 224 pilot or 39,072 study keys. Study support here covers preparation only. The five exposed study IDs remain primary. Paired sensitivity excludes Meeting 2 and 4, Trip 0 and 1 and TravelPlanner test 1, giving 4,879 per condition at complete coverage.
+Preflight exits 1 with a JSON report when cells are blocked. Set `--root` to the intended storage location. Preflight creates the root if needed and verifies writing, syncing and exclusive locking in a temporary child. It also checks each child configuration, loads the selected release once per track, checks synthetic graders and runs local gate checks. These commands make no endpoint requests.
+
+The 112 cells have 224 pilot or 39,072 study keys. Study support here covers preparation only. The five exposed study IDs remain primary. Paired sensitivity excludes Meeting 2 and 4, Trip 0 and 1 and TravelPlanner test 1, giving 4,879 per condition at complete coverage.
 
 The contract and the two selection files are externally pinned. `las_mbpp/projections.json` is an additional local regression fixture derived from verified native bytes for both ordered maps. It binds the typed source and native IDs, split, release hash, exact public text, ordered options, owner observations, entry point, roster and protected reference digest. The five supplied normalized prompt hashes and study quotas are verified separately. Native source file pins and cross-project asset-manifest digests use different encodings. Never rebuild these checks by resampling. Inspect differences against the original release before versioning a change.
 
 ## Only after separate live authorization
 
+For deployment checks without task admission, add `--authorize-local` to preflight. This contacts all six configured deployments even if an independent grader or gate check failed. Pilot and resume always repeat these probes before benchmark work. Each deployment receives a short identity check and, if successful, a prompt containing 4,096 filler words between two random codes. The reply must reproduce both codes in order. An unsuccessful probe blocks admission. Probe logs retain model IDs, deployment identity, declared context, effective timeout, prompt size and reported usage separately from scored requests. Missing metadata stays unknown. Successful boundary recall tests one prompt size and cannot establish the maximum server context.
+
 The following pilot command probes each local deployment, then dispatches the frozen two IDs per track and condition. It creates a unique protected UTC campaign directory. A track-specific setup failure excludes only the blocked cells and produces a partial campaign. A common gate or pool failure blocks the whole pilot. Do not run this command during offline development.
 
 ```bash
-mkdir -p results
-pilot_root=$(mktemp -d "$PWD/results/las-pilot.XXXXXXXX")
 python -m las_mbpp.cli.matrix pilot --authorize-local --requirements "$R" --gate "$GATE" --root "$pilot_root"
 campaign=$(find "$pilot_root" -mindepth 1 -maxdepth 1 -type d -print -quit)
 ```
 
-After interruption, use the original campaign path and settings. Resume repeats setup probes and can send new requests. Completed tasks are skipped. The writer repairs torn journal tails and retains the discarded bytes. A request reservation without a definitive result is quarantined. Investigate its work ID against the deployment before any further dispatch. There is no automatic resend or operator override for unresolved remote work.
+After interruption, use the original campaign path and settings. Resume repeats setup probes and can send new requests. Completed tasks are skipped. The writer repairs torn journal tails and retains the discarded bytes. A bare reservation, a lost reply, a write timeout or a remote protocol failure leaves delivery uncertain. Inspect `pending_work` in the offline export and the original `work_reserved` and `http_result` events. Check the server's request records. If execution occurred or remains unknown, keep the operation paused. Never infer non-execution from a missing reply.
+
+Only after an operator verifies non-execution, save a protected JSON receipt. Copy `run_id`, `call_id`, `work_id` and `wire_sha256` exactly from the reservation. Set `decision` to `not_executed` and `evidence` to a nonempty reference to the server evidence. The offline command checks the receipt against an outstanding attempt and appends its SHA-256 digest under the writer locks. It cannot authenticate the operator's evidence. Retain the original receipt. Reconciliation consumes the original ordinal and never sends a request.
+
+```bash
+python -m las_mbpp.cli.matrix reconcile --campaign "$campaign" --receipt "$protected_receipt"
+```
+
+Resume with the remaining allowance. A confirmed non-execution at ordinal three ends in failure with no fourth send.
 
 ```bash
 python -m las_mbpp.cli.matrix resume --authorize-local --requirements "$R" --gate "$GATE" --campaign "$campaign"
@@ -76,10 +88,15 @@ python -m las_mbpp.cli.matrix aggregate --campaign "$campaign"
 * The original gate weights, 512-token classifier window, threshold 0.803, 2,000-character LAS preview and native actions remain in place. Code Plus tracks use public syntax and entry point signals in place of executed tests in the graph. This affects history, agreement inputs, consensus fallback and feedback. Other matched tracks validate the complete submission without the legacy short last-line fallback. Use fresh evidence for this variant. The classifier and scheduler see public artifacts. The grader alone receives private tests after sealing.
 * One task runs at a time. Final debate retains native parallelism. Client read timeout and answer acceptance cutoff are 300 seconds per send with no extra grace. The response is consumed before acceptance, so a streaming or delayed body can finish later and still contribute usage. This is not a hard wall-clock cancellation. MASRouter uses 120-second reads except 300 for Scheduling. EvoRouter uses a 300-second deadline and 30-second drain. No cross-client latency or reliability ranking follows.
 * Only three sends per eligible operation. The two additional public-format attempts have distinct call IDs. A failed transport never triggers a format retry. Native LAS testing and correction remain algorithm steps. Unknown server work, conflicting counters and absent prices prevent completeness claims.
+* The matched wire schema allows model, text messages, temperature and the Qwen thinking flag. Unknown generation extensions are rejected before dispatch. A reported clipped prompt is an input failure. A length finish is an output truncation. A normal stop with empty public content goes through the submitting role's syntax check.
 
 ## Native records and reference mapping
 
 Keep the whole campaign protected, including logs, snapshots, raw bodies, prompts, predictions and grades. Each cell is under `las/<track>/<condition>`. Rebuild `analysis/` from the native journals. The aggregate never reads credentials, calls the models or sums a wrapper and its children.
+
+Aggregation rejects missing or inconsistent physical attempts, even when another send survives for the same logical call. It also rejects missing terminal tasks in a finished campaign. If aggregation fails, treat any previous exports as stale. Rebuild from intact journals.
+
+`failure_rate` counts terminal execution failures and timeouts per submitted task. `invalid_output_rate` counts invalid sealed answers separately. `retries` counts extra sends. `retry_recovery_rate` divides recovered operations by distinct retried operations, with separate transport and public-format counts. A format repair can succeed even if the answer is wrong. A transport retry within a repair belongs to a separate transport operation. Empty denominators yield null.
 
 | Grain | Native evidence and join | Offline view |
 |---|---|---|

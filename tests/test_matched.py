@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from las_mbpp import analysis, checkpoints, journals, scoring
+from las_mbpp import analysis, checkpoints, journals, local_models, scoring
 from las_mbpp.benchmarks import SIZES, dataset_name, task_row
 from las_mbpp.cli import matrix
 from las_mbpp.controls import cases
@@ -68,14 +68,14 @@ def wire(monkeypatch):
             answer = json.dumps(dict(action=state.action))
         if stage == "consensus":
             answer = '{"selected_agent":"A"}'
-        return httpx.Response(
-            status,
-            json=dict(
-                model=payload["model"],
-                usage=dict(prompt_tokens=100, completion_tokens=30),
-                choices=[dict(message=dict(content=answer), finish_reason="stop")],
-            ),
+        reply = dict(
+            model=payload["model"],
+            usage=dict(prompt_tokens=100, completion_tokens=30),
+            choices=[dict(message=dict(content=answer), finish_reason="stop")],
         )
+        if hasattr(state, "edit_reply"):
+            state.edit_reply(payload, reply)
+        return httpx.Response(status, json=reply)
 
     client = httpx.Client
     monkeypatch.setattr(httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(handler), **kw))
@@ -516,7 +516,7 @@ def test_timeouts_and_unknown_echo(wire):
     wire.fail = timeout
     result = chat()
     assert result["failure_category"] == "timeout" and result["served_model"] is None
-    assert len(wire.sent) == 3
+    assert len(wire.sent) == 1 and result["delivery_unknown"]
 
 
 def test_partial_cost_and_quality():
@@ -727,6 +727,16 @@ def test_no_resend_with_unknown_dispatch(tmp_path, wire, monkeypatch):
     data = json.loads((root / "analysis/summary.json").read_text())
     assert data["pending_work"] == 1 and data["chat"]["sends"] == 0
     assert data["chat"]["raw_total_tokens"]["total"] is None
+    path = matrix.cell_path(root, report["cells"][0]) / "experiment.events.jsonl"
+    reserved = next(e for e in analysis.read_rows(path) if e["event"] == "work_reserved")
+    receipt = {k: reserved[k] for k in ("run_id", "work_id", "call_id", "wire_sha256")}
+    receipt.update(decision="not_executed", evidence="test lookup")
+    journals.confirm_not_executed(path, receipt, digest(receipt), "test")
+    matrix.execute(report, root, tmp_path / "fixture")
+    analysis.export(root, report)
+    work = analysis.read_rows(root / "analysis/requests.jsonl")
+    assert work[0]["reconciled"] and work[0]["elapsed_s"] is None
+    assert work[1]["ordinal"] == 2 and work[1]["predecessor"] == reserved["work_id"]
 
 
 def test_gate_measured_before_interrupted_scheduler(tmp_path, wire, monkeypatch):
@@ -786,3 +796,210 @@ def test_sealed_replay_marks_parser_drift(tmp_path, wire, monkeypatch):
     analysis.export(root, report)
     for row in analysis.read_rows(root / "analysis/tasks.jsonl"):
         assert row["retry_policy_changed"] and row["score"] is None
+
+
+def test_offline_output_preflight(tmp_path, wire, monkeypatch):
+    report = {"commit": "test", "cells": [{"track": "gsm8k"}]}
+    root = tmp_path / "existing"
+    root.write_text("untouched")
+    monkeypatch.setattr(las, "parse_args", lambda *a: (_ for _ in ()).throw(ValueError("invalid settings")))
+    monkeypatch.setattr(matrix, "child_args", lambda *a: [])
+    matrix.preflight(report, tmp_path / "missing", root)
+    assert report["blocked_cells"] == 1 and root.read_text() == "untouched"
+    assert {b.split(":")[0] for b in report["cells"][0]["blockers"]} == {
+        "output root", "gate", "child configuration"
+    }
+    matrix.check_output(tmp_path / "fresh")
+    assert not list((tmp_path / "fresh").iterdir()) and not wire.sent
+
+
+def test_deployment_probes_before_admission(tmp_path, wire):
+    registry, manifest = deployments(LOCAL_MODELS)
+    report = dict(deployments=manifest, cells=[dict(blockers=[])])
+    path = tmp_path / "probes.jsonl"
+
+    def echo(payload, reply):
+        prompt = payload["messages"][-1]["content"]
+        if prompt.startswith("First code:"):
+            first, padding, last, _ = prompt.splitlines()
+            assert len(padding) > 20000
+            reply["choices"][0]["message"]["content"] = first.split()[-1] + " " + last.split()[-1]
+
+    wire.edit_reply = echo
+    assert matrix.probe_deployments(report, registry, path)
+    rows = analysis.read_rows(path)
+    assert len(rows) == len(wire.sent) == 12
+    assert {r["observed"] for r in rows if r["kind"] == "long"} == set(LOCAL_MODELS)
+    assert "First code" not in path.read_text()
+    wire.edit_reply = lambda *args: None
+    assert not matrix.probe_deployments(report, registry)
+    assert report["blocked_cells"] == 1 and len(report["cells"][0]["blockers"]) == 6
+
+
+@pytest.mark.parametrize("options", [
+    {"max_gen_len": 2}, {"extra": {"max_gen_len": None}}, {"extra": [{"unknown": 0}]},
+    {"temperature": {"max_gen_len": 1}}, {"custom_ceiling": 0},
+])
+def test_wire_extensions_fail_closed(wire, monkeypatch, options):
+    monkeypatch.setattr(local_models, "generation_options", lambda *a, **k: options)
+    with pytest.raises(BindingError):
+        chat()
+    assert not wire.sent
+
+
+def test_clipped_prompt_is_not_a_length_stop(wire):
+    def clip_first(payload, reply):
+        if len(wire.sent) == 1:
+            reply["prompt_truncated"] = True
+
+    wire.edit_reply = clip_first
+    task, wire.answer = sample("gsm8k")
+    wire.action = "early_exit"
+    result, trace = invoke(task, Gate(1), "original")
+    attempt = next(e for e in trace.events if e["event"] == "http_result")
+    assert attempt["prompt_clipped"] and not attempt["truncated"]
+    assert attempt["error_class"] == "prompt_clipped" and attempt["parameters"] == {"temperature": 0.7}
+    assert result[3]["output_attempts"][0]["execution_error"] and len(wire.sent) == 2
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.PoolTimeout])
+def test_pre_send_timeouts_may_retry(wire, failure):
+    def fail(*_):
+        if len(wire.sent) < 3:
+            raise failure("before dispatch")
+
+    wire.fail = fail
+    assert chat()["ok"] and len(wire.sent) == 3
+
+
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout, httpx.WriteError, httpx.RemoteProtocolError])
+def test_uncertain_dispatch_requires_receipt(tmp_path, wire, monkeypatch, failure):
+    # The CLI forces local-only mode. Restore the caller's environment after this test.
+    monkeypatch.setenv("LAS_LOCAL_ONLY", "1")
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    path = matrix.cell_path(root, report["cells"][0]) / "experiment.events.jsonl"
+
+    def fail(*_):
+        raise failure("possible server execution")
+
+    wire.fail = fail
+    with pytest.raises(local_models.UncertainDelivery):
+        matrix.execute(report, root, tmp_path / "fixture")
+    wire.fail = None
+    with pytest.raises(ValueError, match="Unresolved dispatch"):
+        matrix.execute(report, root, tmp_path / "fixture")
+    assert len(wire.sent) == 1
+    analysis.export(root, report)
+    summary = json.loads((root / "analysis/summary.json").read_text())
+    assert summary["pending_work"] == 1 and summary["chat"]["sends"] == 1
+    assert summary["chat"]["raw_total_tokens"]["total"] is None
+    result = next(e for e in analysis.read_rows(path) if e["event"] == "http_result")
+    receipt = {k: result[k] for k in ("run_id", "work_id", "call_id", "wire_sha256")}
+    receipt.update(decision="not_executed", evidence="test server lookup")
+    (root / "campaign.json").write_text(json.dumps(report))
+    file = tmp_path / "receipt.json"
+    cmd = ["reconcile", "--campaign", str(root), "--receipt", str(file)]
+    file.write_text(json.dumps(dict(receipt, wire_sha256="different")))
+    with pytest.raises(ValueError):
+        matrix.main(cmd)
+    file.write_text(json.dumps(receipt))
+    matrix.main(cmd)
+    with pytest.raises(ValueError):
+        matrix.main(cmd)
+    assert len(wire.sent) == 1
+    matrix.execute(report, root, tmp_path / "fixture")
+    analysis.export(root, report)
+    work = analysis.read_rows(root / "analysis/requests.jsonl")
+    assert len(work) == 5 and work[0]["reconciled"] and work[0]["abandoned"]
+    assert work[1]["predecessor"] == work[0]["work_id"] and work[1]["remaining"] == 1
+    assert work[1]["recovered"] and work[1]["ordinal"] == 2
+
+
+def test_last_uncertain_attempt_cannot_reopen_budget(tmp_path, wire, monkeypatch):
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    path = matrix.cell_path(root, report["cells"][0]) / "experiment.events.jsonl"
+    wire.statuses = [503, 503]
+
+    def fail(*_):
+        if len(wire.sent) == 3:
+            raise httpx.ReadTimeout("lost reply")
+
+    wire.fail = fail
+    with pytest.raises(local_models.UncertainDelivery):
+        matrix.execute(report, root, tmp_path / "fixture")
+    result = [e for e in analysis.read_rows(path) if e["event"] == "http_result"][-1]
+    receipt = {k: result[k] for k in ("run_id", "work_id", "call_id", "wire_sha256")}
+    receipt.update(decision="not_executed", evidence="test server lookup")
+    journals.confirm_not_executed(path, receipt, digest(receipt), "test")
+    matrix.execute(report, root, tmp_path / "fixture")
+    analysis.export(root, report)
+    work = analysis.read_rows(root / "analysis/requests.jsonl")
+    assert [w["ordinal"] for w in work if w["call_id"] == result["call_id"]] == [1, 2, 3]
+    cell = json.loads((root / "analysis/summary.json").read_text())["cells"][0]
+    assert cell["timed_out"] == 1 and cell["invalid"] == 0 and cell["failure_rate"] == 1
+
+
+@pytest.mark.parametrize("first", ["", "   ", "answer"])
+def test_repair_recovery_is_an_operation(tmp_path, wire, monkeypatch, first):
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    wire.responses = [first, "ignored", "answer", "valid but wrong"]
+    matrix.execute(report, root, tmp_path / "fixture")
+    assert [s for s, _, _ in wire.sent[:4]] == [
+        "debate_initial", "router_decision", "format_repair", "format_repair"
+    ]
+    analysis.export(root, report)
+    summary = json.loads((root / "analysis/summary.json").read_text())
+    assert summary["chat"]["retries"] == 2 and summary["chat"]["retried_operations"] == 1
+    for row in (summary["chat"], summary["cells"][0]):
+        assert row["format_recovered"] == row["recovered"] == 1
+        assert row["transport_recovered"] == 0 and row["retry_recovery_rate"] == 1
+    assert summary["cells"][0]["score"] == 0
+    assert summary["cells"][1]["retry_recovery_rate"] is None
+
+
+def test_export_rejects_missing_success_and_tampering(tmp_path, wire, monkeypatch):
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    wire.statuses = [503, 200]
+    matrix.execute(report, root, tmp_path / "fixture")
+    path = matrix.cell_path(root, report["cells"][0]) / "experiment.events.jsonl"
+    rows = analysis.read_rows(path)
+    retry = next(r for r in rows if r["event"] == "http_result" and r["ordinal"] == 2)
+    path.write_bytes(b"".join(journals.json_line(r) for r in rows if r.get("work_id") != retry["work_id"]))
+    with pytest.raises(ValueError, match="physical evidence"):
+        analysis.export(root, report)
+    retry["raw_usage"]["prompt_tokens"] += 1
+    path.write_bytes(b"".join(map(journals.json_line, rows)))
+    with pytest.raises(ValueError, match="transport history"):
+        analysis.export(root, report)
+
+
+def test_distinct_terminal_rates(tmp_path, wire, monkeypatch):
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    wire.statuses = [400]
+    wire.answer = ""
+    matrix.execute(report, root, tmp_path / "fixture")
+    analysis.export(root, report)
+    failed, invalid = json.loads((root / "analysis/summary.json").read_text())["cells"]
+    assert failed["failure_rate"] == 1 and failed["invalid_output_rate"] == 0
+    assert invalid["failure_rate"] == 0 and invalid["invalid_output_rate"] == 1
+    assert invalid["retried_operations"] == 1 and invalid["retry_recovery_rate"] == 0
+    empty = analysis.quality([])
+    assert empty["failure_rate"] is empty["invalid_output_rate"] is empty["retry_recovery_rate"] is None
+
+
+def test_transport_and_format_recovery_have_distinct_owners(tmp_path, wire, monkeypatch):
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    wire.statuses = [200, 200, 503, 503, 200]
+    wire.responses = ["", "ignored", "ignored", "ignored", "north"]
+    matrix.execute(report, root, tmp_path / "fixture")
+    analysis.export(root, report)
+    chat = json.loads((root / "analysis/summary.json").read_text())["chat"]
+    assert chat["retries"] == 3 and chat["retried_operations"] == 2
+    assert chat["transport_recovered"] == chat["format_recovered"] == 1
+    assert chat["retry_recovery_rate"] == 1
+
+
+def test_finished_campaign_requires_every_unblocked_key(tmp_path, wire, monkeypatch):
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    with pytest.raises(ValueError, match="Missing terminal task"):
+        analysis.export(root, dict(report, status="finished"))

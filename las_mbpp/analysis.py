@@ -152,7 +152,7 @@ def physical(events, deployments):
     calls, pending, sends, actors, gates = {}, {}, [], {}, {}
     starts, executions, completed = {}, defaultdict(list), set()
     seen, ordinal = set(), defaultdict(list)
-    for e in events:
+    for e in journals.delivery_events(events):
         kind = e["event"]
         if kind in ("llm_call_started", "llm_call"):
             c = e["call"]
@@ -231,6 +231,9 @@ def physical(events, deployments):
             if (
                 key in seen
                 or cid not in calls
+                or e["attempt_id"] != key
+                or e["operation_id"] != cid
+                or e["task_attempt"] != calls[cid]["task_attempt_id"]
                 or e["ordinal"] != len(prior) + 1
                 or len(prior) >= 3
                 or e["predecessor"] != (prior[-1] if prior else None)
@@ -247,9 +250,8 @@ def physical(events, deployments):
                 raise ValueError("Orphaned or duplicate work")
             cid, execution = link
             c = calls[cid]
-            if e.get("error_class") == "interrupted" and not e.get("status_code"):
+            if e.get("delivery_unknown"):
                 pending[e["work_id"]] = link
-                continue
             fields = (
                 "call_id",
                 "operation_id",
@@ -270,6 +272,12 @@ def physical(events, deployments):
                 "timeout_s",
                 "wire_sha256",
                 "cap_flags",
+                "parameters",
+                "prompt_clipped",
+                "delivery_unknown",
+                "reconciled",
+                "evidence_sha256",
+                "remaining",
                 "input_sha256",
                 "status_code",
                 "channel",
@@ -310,6 +318,74 @@ def physical(events, deployments):
     return sends, list(actors.values()), list(gates.values()), list(pending)
 
 
+def check_committed_work(record, sends, pending):
+    """Reconcile identities and outcomes, including work done before a restart."""
+    by_call = defaultdict(list)
+    for send in sends:
+        by_call[send["call_id"]].append(send)
+    seen = set()
+    for call in record["calls"]:
+        cid = call["call_id"]
+        actual = by_call[cid]
+        current = [a["attributes"] for a in call["http_attempts"]]
+        expected = call.get("prior_work", []) + current
+        if (cid in seen or pending or not actual or len(actual) != len(expected)
+                or len(current) != (call["attempts"] or 0)
+                or call.get("repair_of") != actual[-1]["repair_of"]
+                or (actual[-1]["status"] == "ok") != call["ok"]):
+            raise ValueError("Committed call missing or inconsistent physical evidence")
+        seen.add(cid)
+        for saved, observed in zip(expected, actual):
+            fields = ("work_id", "attempt_id", "call_id", "operation_id", "ordinal", "predecessor",
+                      "wire_sha256", "status", "error_class", "served_model", "finish_reason", "status_code",
+                      "retry_wait_s", "remaining", "prompt_clipped", "parameters")
+            if (any(saved.get(k) != observed[k] for k in fields)
+                    or saved.get("send_seconds") != observed["elapsed_s"]
+                    or any(observed[k] != v for k, v in counters(saved).items())):
+                raise ValueError("Committed transport history differs from event journal")
+    if set(by_call) != seen:
+        raise ValueError("Unmatched physical work in committed task")
+
+
+def mark_repairs(work, attempts):
+    """A corrected public format succeeds independently of the private grade."""
+    accepted = {a["producer_call_id"] for a in attempts
+                if not a["execution_error"] and not a["output_format_error"]}
+    if attempts:
+        for group in attempts[-1]["votes"].values():
+            accepted.update(v["call_id"] for v in group if v["label"] is not None and not v["error"])
+    parents = {w["call_id"]: w["repair_of"] for w in work}
+    for w in work:
+        parent = w["repair_of"]
+        root, ordinal = w["call_id"], 1
+        while parent:
+            if parent not in parents or ordinal >= 3:
+                raise ValueError("Unmatched or excessive format recovery")
+            root, ordinal = parent, ordinal + 1
+            parent = parents[parent]
+        w.update(format_operation_id=root if ordinal > 1 else None, format_ordinal=ordinal,
+                 format_remaining=3 - ordinal if ordinal > 1 else None,
+                 format_owner=w["agent_id"] if ordinal > 1 else None,
+                 format_recovered=ordinal > 1 and w["status"] == "ok" and w["call_id"] in accepted)
+
+
+def recovery_counts(work):
+    # A repair may itself need a transport retry. These have distinct owners.
+    return dict(
+        transport_retried=len({w["call_id"] for w in work if w["ordinal"] > 1}),
+        transport_recovered=len({w["call_id"] for w in work if w["recovered"]}),
+        format_retried=len({w["format_operation_id"] for w in work if w["repair_of"]}),
+        format_recovered=len({w["format_operation_id"] for w in work if w["format_recovered"]}),
+    )
+
+
+def recovery_metrics(counts):
+    retried = counts["transport_retried"] + counts["format_retried"]
+    recovered = counts["transport_recovered"] + counts["format_recovered"]
+    return dict(**counts, retried_operations=retried, recovered=recovered,
+                retry_recovery_rate=recovered / retried if retried else None)
+
+
 def work_summary(work):
     return dict(
         **totals(work),
@@ -318,7 +394,7 @@ def work_summary(work):
         failed=sum(w["status"] != "ok" for w in work),
         successful=sum(w["status"] == "ok" for w in work),
         retries=sum(w["ordinal"] > 1 or bool(w["repair_of"]) for w in work),
-        recovered=sum(w["recovered"] for w in work),
+        **recovery_metrics(recovery_counts(work)),
         exhausted=sum(w["exhausted"] for w in work),
         fallback=sum(bool(w["fallback_of"]) for w in work),
         abandoned=sum(bool(w.get("abandoned")) for w in work),
@@ -330,6 +406,10 @@ def quality(rows):
     admitted = [r for r in rows if r["admitted"]]
     submitted = [r for r in admitted if r["submitted"]]
     valid = [r for r in submitted if r["valid"]]
+    failed = sum(r["status"] == "failed" for r in submitted)
+    timed_out = sum(r["status"] == "timeout" for r in submitted)
+    invalid = sum(r["grade_status"] == "graded" and r["valid"] is False for r in submitted)
+    recoveries = {k: sum(r.get(k, 0) for r in submitted) for k in recovery_counts([])}
     unresolved = sum(r["score"] is None for r in admitted)
     binary = all(r["metric"] != "all_task_f1" for r in rows)
     if len({r["metric"] for r in rows}) > 1:
@@ -348,9 +428,12 @@ def quality(rows):
         admitted=len(admitted),
         submitted=len(submitted),
         valid=len(valid),
-        invalid=sum(r["valid"] is False for r in submitted),
-        failed=sum(r["status"] == "failed" for r in submitted),
-        timed_out=sum(r["status"] == "timeout" for r in submitted),
+        invalid=invalid,
+        failed=failed,
+        timed_out=timed_out,
+        failure_rate=(failed + timed_out) / len(submitted) if submitted else None,
+        invalid_output_rate=invalid / len(submitted) if submitted else None,
+        **recovery_metrics(recoveries),
         unresolved=unresolved,
         graded=sum(r["grade_status"] == "graded" for r in submitted),
         paired=sum(r["paired"] for r in rows),
@@ -395,6 +478,7 @@ def reconstruct(path, cell, rates=None, allocations=None):
                     "llm_call_started",
                     "llm_call",
                     "work_reserved",
+                    "work_reconciled",
                     "http_result",
                     "gate_result",
                     "router_decision",
@@ -466,6 +550,9 @@ def reconstruct(path, cell, rates=None, allocations=None):
         ):
             raise ValueError("Missing task lineage")
         sends, actors, gates, pending = physical(logs, profile.get("deployments", {}))
+        if record:
+            check_committed_work(record, sends, pending)
+        mark_repairs(sends, record.get("output_attempts", []))
         grade = grades.get(key, {})
         outcome = grade.get("score", record.get("grade", {}))
         failure = outcome.get("execution_error")
@@ -527,7 +614,8 @@ def reconstruct(path, cell, rates=None, allocations=None):
         charges = [w["cost"] for w in sends + gates]
         priced = bool(record and charges) and None not in charges and not pending
         single = [w for w in sends if w["task_attempt_id"] == task.get("task_attempt")]
-        spans = [(w["start_monotonic"], w["start_monotonic"] + w["elapsed_s"]) for w in single]
+        spans = [(w["start_monotonic"], w["start_monotonic"] + w["elapsed_s"])
+                 for w in single if w["elapsed_s"] is not None]
         selected = record.get("task_attempt")
         sample = next((s for s in record.get("spans", []) if s["name"] == "evaluation.sample"), None)
         parent = (sample["start_monotonic_ns"] / 1e9, sample["finish_monotonic_ns"] / 1e9) if sample else None
@@ -544,6 +632,7 @@ def reconstruct(path, cell, rates=None, allocations=None):
             terminal_at=record.get("terminal_at"),
             elapsed_s=elapsed,
             status=status,
+            **recovery_counts(sends),
             failure_class=failure,
             stopping_reason=failure or record.get("execution", {}).get("final_node"),
             early_exit=early,
@@ -596,10 +685,6 @@ def reconstruct(path, cell, rates=None, allocations=None):
                 ]
             ),
         )
-        if record and any(
-            cid not in {w["call_id"] for w in sends} for cid in (c["call_id"] for c in record["calls"])
-        ):
-            raise ValueError("Committed call missing physical evidence")
         yield row, sends, actors, gates
 
 
@@ -616,6 +701,8 @@ def export(root, campaign, rates_path=None):
     for cell in campaign["cells"]:
         directory = root / "las" / cell["track"] / cell["condition"]
         for row, sends, executions, nonchat in reconstruct(directory, cell, rates, allocations):
+            if campaign.get("status") in ("finished", "partial") and row["status"] in ("unsubmitted", "interrupted"):
+                raise ValueError("Missing terminal task in completed campaign")
             tasks.append(row)
             work.extend(sends)
             actors.extend(executions)

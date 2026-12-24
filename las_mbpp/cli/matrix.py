@@ -1,11 +1,13 @@
-"""Matched local LAS campaigns. Only the explicitly authorized pilot operation sends requests."""
+"""Matched local LAS campaigns. Deployment probes and pilot requests require explicit authorization."""
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -16,7 +18,7 @@ from las_mbpp.checkpoints import verified_gate
 from las_mbpp.config import DEFAULT_GATE_CHECKPOINT, DEFAULT_RESULTS_DIR, PROJECT_ROOT
 from las_mbpp.controls import validate_grader
 from las_mbpp.keys import load_env_file
-from las_mbpp.local_models import LocalChatClient, bindings
+from las_mbpp.local_models import BindingError, LocalChatClient, bindings, unique_object
 from las_mbpp.matched import (
     CONDITIONS,
     POOL,
@@ -170,11 +172,28 @@ def gate_probe(las, scorer):
     )
 
 
-def preflight(report, checkpoint):
+def check_output(root):
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root, prefix=".las-check-") as scratch:
+        path = Path(scratch)
+        with journals.open_writer_lock(path / ".lock") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            journals.append(path / "write.jsonl", {"ok": True})
+            journals.sync_directory(path)
+
+
+def preflight(report, checkpoint, root=DEFAULT_RESULTS_DIR):
     """Offline only. Verify all inputs even when an independent prerequisite is missing."""
     from las_mbpp.workflows import mbpp_las_distilbert as las
 
     failures = []
+    report["output_root"] = str(root)
+    try:
+        check_output(root)
+        report["output_status"] = "write, sync and lock passed"
+    except OSError as exc:
+        report["output_status"] = f"blocked: {exc}"
+        failures.append(f"output root: {exc}")
     if not report["commit"]:
         failures.append("Missing repository lineage")
     registry = None
@@ -203,7 +222,11 @@ def preflight(report, checkpoint):
     checks = report["tracks"] = {}
     for cell in report["cells"]:
         track = cell["track"]
-        args = las.parse_args(child_args(cell, Path("."), checkpoint), cell)
+        try:
+            args = las.parse_args(child_args(cell, root, checkpoint), cell)
+        except (SystemExit, OSError, ValueError, RuntimeError) as exc:
+            cell["blockers"] = failures + [f"child configuration: {exc}"]
+            continue
         if track not in checks:
             info = checks[track] = dict(blockers=[], loaded=0, grader="unchecked")
             try:
@@ -221,6 +244,37 @@ def preflight(report, checkpoint):
         cell["blockers"] = failures + checks[track]["blockers"]
     report["blocked_cells"] = sum(bool(c["blockers"]) for c in report["cells"])
     return registry
+
+
+def probe_deployments(report, registry, journal=None):
+    """Authorized setup only. Keep prompts, replies and secrets out of the probe log."""
+    probe = LocalChatClient(max_tokens=None, temperature=0, registry=registry)
+    results = report["probes"] = []
+    for model in POOL:
+        for long_prompt in (False, True):
+            row = dict(model=model, at=now(), kind="long" if long_prompt else "identity",
+                       context=registry[model].context, enforced_limit=registry[model].enforced_limit,
+                       deployment_id=report["deployments"][model]["deployment_id"])
+            try:
+                result = probe.probe(model, long_prompt=long_prompt)
+                row.update(status="passed", observed=result["reported_model"], finish_reason=result["finish_reason"],
+                           prompt_chars=result["prompt_chars"], timeout_s=result["probe_timeout_s"],
+                           input_tokens=(result["provider_usage"] or {}).get("input_tokens"),
+                           prompt_clipped=result["prompt_clipped"])
+            except BindingError as exc:
+                row.update(status="blocked", reason=str(exc))
+            results.append(row)
+            if journal:
+                journals.append(journal, row)
+            if row["status"] == "blocked":
+                break
+    failed = [f"{r['kind']} probe failed for {r['model']}" for r in results if r["status"] == "blocked"]
+    if failed:
+        for cell in report["cells"]:
+            cell["blockers"].extend(failed)
+        report["blocked_cells"] = len(report["cells"])
+    report["deployment_status"] = "blocked" if failed else "identity and long prompts passed"
+    return not failed
 
 
 def execute(report, root, checkpoint, replay=False):
@@ -253,9 +307,24 @@ def execute(report, root, checkpoint, replay=False):
         raise RuntimeError("Unresolved regrades: " + ", ".join(replay_failures))
 
 
+def reconcile(root, campaign, path):
+    raw = path.read_bytes()
+    receipt = json.loads(raw, object_pairs_hook=unique_object)
+    for cell in campaign["cells"]:
+        if receipt["run_id"] == f"{root.name}-{cell['track']}-{cell['condition']}":
+            directory = cell_path(root, cell)
+            with journals.open_writer_lock(directory / ".run.lock") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                journals.confirm_not_executed(directory / "experiment.events.jsonl", receipt,
+                                              hashlib.sha256(raw).hexdigest(), now())
+            return
+    raise ValueError("Receipt does not identify a run in this campaign")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["plan", "preflight", "pilot", "resume", "regrade", "aggregate"])
+    parser.add_argument("action", choices=["plan", "preflight", "pilot", "resume", "regrade", "aggregate", "reconcile"])
+    parser.add_argument("--receipt", type=Path, help="Protected JSON evidence of confirmed non-execution")
     parser.add_argument("--requirements", type=Path)
     parser.add_argument("--cohort", choices=["pilot", "study"], default="pilot")
     parser.add_argument("--seed", type=int, default=1234)
@@ -263,7 +332,8 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, default=DEFAULT_RESULTS_DIR)
     parser.add_argument("--campaign", type=Path)
     parser.add_argument("--gate", type=Path, default=DEFAULT_GATE_CHECKPOINT)
-    parser.add_argument("--authorize-local", action="store_true")
+    parser.add_argument("--authorize-local", action="store_true",
+                        help="Permit deployment probes during preflight, or probes and pilot work on pilot/resume")
     parser.add_argument("--rates", type=Path)
     parser.add_argument(
         "--hidden-limits",
@@ -278,20 +348,25 @@ def main(argv=None):
     action = args.action
     if action in ("pilot", "resume") and (not args.authorize_local or args.cohort != "pilot"):
         parser.error("Only an explicitly authorized development pilot can dispatch")
-    if action in ("resume", "aggregate", "regrade") and not args.campaign:
+    offline = ("aggregate", "regrade", "reconcile")
+    if (action == "reconcile") != bool(args.receipt):
+        parser.error("--receipt is required only for reconcile")
+    if (action in offline or action == "resume") and not args.campaign:
         parser.error("--campaign required")
-    if action not in ("aggregate", "regrade") and not args.requirements:
+    if action not in offline and not args.requirements:
         parser.error("--requirements required")
-    if action in ("aggregate", "regrade", "resume"):
+    if action in offline or action == "resume":
         root = args.campaign.resolve(strict=True)
         saved = json.loads((root / "campaign.json").read_text())
         if saved["experiment_id"] != root.name:
             raise ValueError("Campaign identity differs")
-        if action in ("aggregate", "regrade"):
+        if action in offline:
             from las_mbpp.analysis import export
 
             with journals.open_writer_lock(root / ".campaign.lock") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if action == "reconcile":
+                    return reconcile(root, saved, args.receipt)
                 if action == "aggregate":
                     return export(root, saved, args.rates)
                 return execute(saved, root, args.gate, replay=True)
@@ -312,8 +387,10 @@ def main(argv=None):
     if action == "plan":
         print(json.dumps(report))
         return
-    registry = preflight(report, args.gate)
+    registry = preflight(report, args.gate, root if action == "resume" else args.root)
     if action == "preflight":
+        if args.authorize_local and registry is not None and report["deployment_status"] != "blocked":
+            probe_deployments(report, registry)
         print(json.dumps(report))
         return 1 if report["blocked_cells"] else 0
     if report["blocked_cells"] == len(report["cells"]):
@@ -335,10 +412,8 @@ def main(argv=None):
             report.update(experiment_id=root.name, started_at=now(), ended_at=None)
             write_json(root / "campaign.json", report)
         # Probes are setup work, never charged to benchmark invocations.
-        probe = LocalChatClient(max_tokens=None, temperature=0, registry=registry)
-        for model in POOL:
-            result = probe.probe(model)
-            journals.append(root / "probes.jsonl", dict(model=model, observed=result["reported_model"], at=now()))
+        if not probe_deployments(report, registry, root / "probes.jsonl"):
+            raise RuntimeError("Deployment probe failed. Review probes.jsonl before admission.")
         execute(report, root, args.gate)
         report["ended_at"] = now()
         report["status"] = "partial" if report["blocked_cells"] else "finished"

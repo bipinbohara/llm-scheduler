@@ -12,6 +12,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from secrets import token_hex
 from urllib.parse import urlsplit
 
 from las_mbpp.telemetry import CALL, HTTP_HOOKS, event, now, observe_http_result
@@ -23,6 +24,10 @@ class BindingError(ValueError):
     def __init__(self, message, **observation):
         super().__init__(message)
         self.observation = observation
+
+
+class UncertainDelivery(RuntimeError):
+    """The server might have executed this send. Stop until it is reconciled."""
 
 
 _LOCAL = tuple(map(ipaddress.ip_network, (
@@ -43,10 +48,11 @@ class LocalModel:
     precision: str | None = None
     context: int | None = None
     enforced_limit: int | None = None
+    load: str | None = None
 
     @property
     def metadata(self):
-        return {k: getattr(self, k) for k in ("revision", "template_sha256", "precision", "context", "enforced_limit")}
+        return {k: getattr(self, k) for k in ("revision", "template_sha256", "precision", "context", "enforced_limit", "load")}
 
     def endpoint(self) -> str:
         url = self.base_url or os.getenv(f"{self.env_prefix}_BASE_URL", "")
@@ -253,7 +259,7 @@ def reported_usage(counts):
 
 def inspect_wire(request, expected, uncapped):
     body = json.loads(request.content, object_pairs_hook=unique_object)
-    if body.get("model") != expected:
+    if not isinstance(body, dict) or body.get("model") != expected:
         raise BindingError("Wire model differs from assigned deployment")
 
     def caps(value):
@@ -271,7 +277,23 @@ def inspect_wire(request, expected, uncapped):
     found = list(caps(body))
     if uncapped and found:
         raise BindingError("Unexpected generation ceiling on serialized request")
-    return dict(requested_model=expected, cap_flags=found, wire_sha256=hashlib.sha256(request.content).hexdigest(),
+    # Matched workers only use these scalar options. Reject unknown extensions
+    # even when their names bear no resemblance to a token budget.
+    parameters = {}
+    if uncapped:
+        messages = body.get("messages")
+        allowed = {"model", "messages", "temperature", "enable_thinking"}
+        if (body.keys() - allowed or not isinstance(messages, list)
+                or any(not isinstance(m, dict) or set(m) != {"role", "content"}
+                       or m["role"] not in ("system", "user", "assistant")
+                       or not isinstance(m["content"], str) for m in messages)
+                or type(body.get("enable_thinking", False)) is not bool
+                or type(body.get("temperature", 0)) not in (float, int)
+                or not math.isfinite(body.get("temperature", 0))):
+            raise BindingError("Unsupported matched request parameter or message")
+        parameters = {k: body[k] for k in ("temperature", "enable_thinking") if k in body}
+    return dict(requested_model=expected, cap_flags=found, parameters=parameters,
+                wire_sha256=hashlib.sha256(request.content).hexdigest(),
                 input_sha256=hashlib.sha256(json.dumps(body["messages"], sort_keys=True).encode()).hexdigest())
 
 
@@ -331,6 +353,16 @@ class LocalChatClient:
         text, channel, finish, category = "", None, None, None
         payload, waits, usage = {}, [], {}
         previous = call.get("prior_work", [])
+        if any(p.get("delivery_unknown") or not p["retryable"] for p in previous):
+            raise UncertainDelivery("Unresolved or non-retryable prior work")
+        if len(previous) == self.attempts and previous[-1].get("reconciled"):
+            # The final allowed send was reconciled after interruption. Return
+            # the terminal failure to the graph without issuing a fourth send.
+            failure = previous[-1]["error_class"]
+            return dict(ok=False, error=f"Exhausted {failure}", failure_category=failure, output_text="",
+                        usage=dict(input_tokens=0, output_tokens=0, total_tokens=0), provider_usage=None,
+                        attempts=len(previous), retry_waits=[], latency_sec=0,
+                        finish_reason=None, reported_model=None, served_model=None, parameters=options)
         if len(previous) >= self.attempts:
             raise BindingError("Transport attempts exhausted")
         expected_body = previous[-1]["wire_sha256"] if previous else None
@@ -351,10 +383,18 @@ class LocalChatClient:
         with self.httpx.Client(timeout=self.httpx.Timeout(self.timeout, connect=min(10, self.timeout)),
                                trust_env=False, follow_redirects=False, event_hooks=hooks) as client:
             for attempt in range(len(previous)+1, self.attempts+1):
+                if attempt > 1:
+                    before = time.perf_counter()
+                    time.sleep(2 ** (attempt - 2))
+                    waits.append(time.perf_counter() - before)
+                    cause = previous[-1]["error_class"] if attempt == len(previous)+1 else category
+                    event("provider_retry", attempt=attempt-1, seconds=waits[-1], category=cause)
                 response = None
                 status, usage, payload, raw_usage = None, {}, {}, {}
                 text, channel, finish = "", None, None
                 retryable = False
+                delivery_unknown = False
+                clipped = None
                 category = "interrupted"
                 sent = time.perf_counter()
                 try:
@@ -368,6 +408,10 @@ class LocalChatClient:
                         raise BindingError(f"Missing or mismatched response model for {model}",
                                            reported_model=payload.get("model"), http_status=status,
                                            served_model=payload.get("model"), provider_usage=usage, retry_waits=waits)
+                    flags = [source[k] for source in (payload, raw_usage) if isinstance(source, dict)
+                             for k in ("prompt_clipped", "prompt_truncated", "input_truncated")
+                             if type(source.get(k)) is bool]
+                    clipped = any(flags) if flags else None
                     choice = payload["choices"][0]
                     finish = choice.get("finish_reason")
                     if finish is not None and not isinstance(finish, str):
@@ -378,12 +422,21 @@ class LocalChatClient:
                     if uncapped and time.perf_counter() - sent > self.timeout:
                         category = "timeout"
                         text = ""
+                    elif uncapped and clipped:
+                        category = "prompt_clipped"
+                        text = ""
                     elif finish == "content_filter":
                         category = "content_filter"
                         text = ""
                     elif not text and ballot is None:
                         _, channel = reply_text(choice["message"])
-                        category = "reasoning_only" if channel in ("reasoning", "reasoning_content") else "empty_response"
+                        if channel in ("reasoning", "reasoning_content"):
+                            category = "reasoning_only"
+                        elif (not uncapped or channel is not None or finish not in (None, "stop")
+                              or call.get("role_class") != "worker"):
+                            category = "empty_response"
+                        # Empty matched content on a normal stop belongs to the
+                        # submitting role's public syntax check, like a ballot.
                     break
                 except BindingError:
                     category = "model_binding"
@@ -402,8 +455,13 @@ class LocalChatClient:
                     retryable = category == "http_error" and status in {408, 409, 429, 500, 502, 503, 504}
                 except self.httpx.RequestError as exc:
                     category = "timeout" if isinstance(exc, self.httpx.TimeoutException) else "transport_error"
-                    retryable = isinstance(exc, (self.httpx.NetworkError, self.httpx.TimeoutException,
-                                                 self.httpx.RemoteProtocolError))
+                    retryable = isinstance(exc, (self.httpx.ConnectError, self.httpx.ConnectTimeout,
+                                                 self.httpx.PoolTimeout))
+                    delivery_unknown = not retryable and isinstance(
+                        exc, (self.httpx.NetworkError, self.httpx.TimeoutException, self.httpx.RemoteProtocolError)
+                    )
+                    if delivery_unknown and context and context[0].run.settings.get("matched"):
+                        raise UncertainDelivery(f"Unresolved dispatch for {call['call_id']}, reconcile before resume") from exc
                 except (KeyError, IndexError, TypeError, ValueError, AttributeError):
                     category = "malformed_response"
                     break
@@ -414,33 +472,41 @@ class LocalChatClient:
                                         ("prompt_tokens", "completion_tokens", "total_tokens", "input_tokens",
                                          "output_tokens") if k in raw}, served_model=echo, finish_reason=finish,
                                         channel=channel, error_class=category, retryable=retryable,
+                                        prompt_clipped=clipped, delivery_unknown=delivery_unknown or category == "interrupted",
                                         truncated=finish in {"length", "max_tokens", "max_output_tokens"},
                                         status="ok" if category is None else "error",
                                         response_body=response.text if uncapped and response is not None else None,
                                         late=bool(uncapped and time.perf_counter() - sent > self.timeout))
                 if not retryable:
                     break
-                if attempt < self.attempts:
-                    before = time.perf_counter()
-                    time.sleep(2 ** (attempt - 1))
-                    waits.append(time.perf_counter() - before)
-                    event("provider_retry", attempt=attempt, seconds=waits[-1], category=category)
         counts = {name: usage.get(name, 0) for name in ("input_tokens", "output_tokens", "total_tokens")}
         return {
             "ok": category is None, "error": f"Local {category} (HTTP {status})" if category else "",
             "output_text": text, "usage": counts, "provider_usage": usage or None,
             "latency_sec": time.perf_counter() - start, "finish_reason": finish, "http_status": status,
             "attempts": attempt, "retry_waits": waits, "usage_reported": bool(usage),
+            "delivery_unknown": delivery_unknown, "prompt_clipped": clipped,
             "reasoning_only": channel in ("reasoning", "reasoning_content"), "channel": channel,
             "failure_category": category, "reported_model": payload.get("model") if isinstance(payload, dict) else None,
             "response_id": payload.get("id") if isinstance(payload, dict) else None,
             "served_model": payload.get("model") if isinstance(payload, dict) else None, "parameters": options, "message_count": len(messages),
         }
 
-    def probe(self, model):
+    def probe(self, model, *, long_prompt=False):
         probe = LocalChatClient(max_tokens=None if self.max_tokens is None else 512, temperature=0, registry=self.registry, baseline=self.baseline)
-        probe.timeout, probe.attempts = 30, 1
-        result = probe.call(system_prompt="", user_prompt="Reply with the word OK.", model=model)
-        if not result["ok"] or result["finish_reason"] == "length" or result["channel"] != "content":
+        probe.timeout, probe.attempts = (self.timeout if long_prompt else 30), 1
+        prompt = "Reply with the word OK."
+        if long_prompt:
+            # Both ends must survive the server's chat template and any input clipping.
+            first, last = token_hex(6), token_hex(6)
+            prompt = (f"First code: {first}\n" + " sample" * 4096 + f"\nLast code: {last}\n"
+                      "Repeat the first and last codes in order separated by one space. No other text.")
+        result = probe.call(system_prompt="", user_prompt=prompt, model=model)
+        if (not result["ok"] or result["finish_reason"] in ("length", "max_tokens", "max_output_tokens")
+                or result["channel"] != "content"):
             raise BindingError(f"Unusable probe reply for {model}")
+        if long_prompt and result["output_text"].split() != [first, last]:
+            raise BindingError(f"Long-prompt boundary check failed for {model}")
+        result["probe_timeout_s"] = probe.timeout
+        result["prompt_chars"] = len(prompt)
         return result

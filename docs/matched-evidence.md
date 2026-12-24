@@ -1,6 +1,20 @@
 # LAS matched profile evidence
 
-## Scope
+## Recovery and preflight changes after PR #5
+
+The earlier table below records the original implementation. The following cases supersede its coverage for five controls. Run `python -m pytest -q tests/test_matched.py` with the frozen files and data root from the [runbook](matched-local.md). The new cases use synthetic responses and disposable journals.
+
+| Control | Regression case | Required outcome |
+|---|---|---|
+| C06 | `test_offline_output_preflight`, `test_deployment_probes_before_admission` | Report an invalid output root alongside missing assets. Block admission on a failed long-prompt check. |
+| C07 | `test_wire_extensions_fail_closed`, `test_clipped_prompt_is_not_a_length_stop` | Reject top-level and nested limits before a send. Distinguish clipped inputs from output length stops. |
+| C08 | `test_pre_send_timeouts_may_retry`, `test_repair_recovery_is_an_operation` | Retry known pre-send failures with backoff. Give empty public answers the same bounded syntax repair as malformed answers. |
+| C09 | `test_uncertain_dispatch_requires_receipt`, `test_last_uncertain_attempt_cannot_reopen_budget` | Pause on uncertain execution. Preserve the attempt across restart. Refuse stale evidence and prevent a fourth send. |
+| C18 | `test_export_rejects_missing_success_and_tampering`, `test_distinct_terminal_rates`, `test_transport_and_format_recovery_have_distinct_owners` | Reject a missing successful retry and changed usage. Separate failures from invalid outputs. Measure recovery per retried operation. |
+
+Real server context behavior, trained gate decisions and isolated code grading still require their corresponding deployments and assets. A change to retry eligibility requires fresh inference for affected comparisons.
+
+## Original PR #5 scope
 
 The target remote is `https://github.com/bipinbohara/llm-scheduler.git`. The initial fetch matched the audited SHA `232d1fe5fcde445ed9e838eff37777aa22469523`. Before opening the PR, a second fetch showed that `origin/run-local` had advanced by two commits to `1669068f2bfd9be9548d46f015a5e4496f5090d2`. The implementation on `codex/matched-local` was rebased onto that tip. Only the target repository changed. The read-only requirements files verified against the following SHA-256 values.
 
