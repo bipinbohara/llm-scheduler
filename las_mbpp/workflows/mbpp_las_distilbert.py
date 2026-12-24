@@ -26,11 +26,11 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from las_mbpp.config import DEFAULT_GATE_CHECKPOINT, DEFAULT_RESULTS_DIR  # noqa: E402
 from las_mbpp.checkpoints import checkpoint_identity
-from las_mbpp.benchmarks import add_dataset_argument, generation_args, sanitized_mbpp_records
+from las_mbpp.benchmarks import SIZES, add_dataset_argument, generation_args, sanitized_mbpp_records
 from las_mbpp.scoring import stage_check
 from las_mbpp.workflows.submission import configure_benchmark, probe_models, run_submission, select_tasks
 from las_mbpp.evaluation import run_native_evaluation
-from las_mbpp.local_models import BindingError, LocalChatClient, bindings, get_local_model, positive_int
+from las_mbpp.local_models import BindingError, LocalChatClient, bindings, distinct_workers, get_local_model, positive_int
 from las_mbpp.telemetry import HTTP_HOOKS, event, model_node, observe, submit
 from las_mbpp.run_artifacts import RunArtifacts, TracedClient, add_run_arguments, public_url, url_secrets
 from las_mbpp.prompts import (  # noqa: E402
@@ -1581,6 +1581,7 @@ def run_pipeline_for_task(
     rows: List[Dict[str, Any]] = []
     stage_index = 0
     debate_agents = task.get("agents", ["A", "B", "C"])
+    workers = task.get("debate_models") or dict.fromkeys(debate_agents, model)
     route_decision: Optional[RouteDecision] = None
 
     def _gate_one_row(
@@ -1644,7 +1645,7 @@ def run_pipeline_for_task(
             client, "debate_initial", f"debate_agent_{agent}",
             system_prompt=worker_system(task),
             user_prompt=prompt,
-            model=model,
+            model=workers[agent],
         )
         eval_res = evaluate_code(task, llm_res["output_text"], timeout_sec=eval_timeout_sec,
                                  source_call_id=llm_res.get("_trace_call_id"), stage="debate")
@@ -1662,7 +1663,7 @@ def run_pipeline_for_task(
             stage_index=stage_index,
             stage_name="debate_initial",
             agent_name=f"debate_agent_{agent}",
-            model_name=model,
+            model_name=workers[agent],
             system_prompt=worker_system(task),
             input_prompt=prompt,
             output_text=llm_res["output_text"],
@@ -1740,7 +1741,7 @@ def run_pipeline_for_task(
         final_debate_requests[agent] = {
             "system_prompt": worker_system(task),
             "user_prompt": prompt,
-            "model": model,
+            "model": workers[agent],
         }
 
     event("round", round_index=2, agents=[f"debate_agent_{agent}" for agent in debate_agents],
@@ -1766,7 +1767,7 @@ def run_pipeline_for_task(
                 stage_index=stage_index,
                 stage_name="debate_final",
                 agent_name=f"debate_agent_{agent}",
-                model_name=model,
+                model_name=workers[agent],
                 system_prompt=worker_system(task),
                 input_prompt=final_debate_requests[agent]["user_prompt"],
                 output_text=llm_res["output_text"],
@@ -2192,7 +2193,7 @@ def _run_task_pipeline_job(
     return rows, final_eval, code, traced.calls + traced_router.calls, time.perf_counter() - start, extra, trace
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description=(
             "Run an MBPP multi-agent pipeline with online gate scoring + LAS routing "
@@ -2201,6 +2202,8 @@ def parse_args() -> argparse.Namespace:
     )
     add_dataset_argument(ap)
     add_run_arguments(ap)
+    ap.add_argument("--model_assignment", choices=("original", "full-heterogeneous", "homogeneous"),
+                    help="Local benchmark pilot. Homogeneous uses --model for every worker. LAS stays separate.")
     ap.add_argument("--splits", type=str, default=None, help="Comma-separated MBPP splits.")
     ap.add_argument("--limit_per_split", type=int, default=None, help="Optional limit per split.")
     ap.add_argument("--task_ids", type=str, default=None, help="Optional comma-separated task_ids filter.")
@@ -2360,11 +2363,14 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_GATE_THRESHOLD,
         help="Gate threshold for invoking LAS.",
     )
-    return generation_args(ap, DEFAULT_MAX_TOKENS)
+    args = generation_args(ap, DEFAULT_MAX_TOKENS, argv)
+    if args.model_assignment and (args.llm_api != "local" or args.dataset not in SIZES):
+        ap.error("--model_assignment requires a benchmark and --llm_api local")
+    return args
 
 
-def main() -> None:
-    args = parse_args()
+def main(argv=None, *, snapshots=None) -> None:
+    args = parse_args(argv)
     raw_splits = args.splits or ("train,test" if args.dataset == "mbpp" else "test")
     splits = list(dict.fromkeys(s.strip() for s in raw_splits.split(",") if s.strip()))
     if not splits:
@@ -2395,6 +2401,8 @@ def main() -> None:
             binding = get_local_model(name, registry)
             binding.endpoint()
             secrets.append(binding.key())
+    if args.model_assignment == "full-heterogeneous":
+        secrets.extend(spec.key() for spec in registry.values())
     if args.probe:
         client = LocalChatClient(max_tokens=512, temperature=0, registry=registry)
         return probe_models(*[(client, name) for backend, name in ((args.llm_api, args.model), (las_llm_api, las_model))
@@ -2468,12 +2476,23 @@ def main() -> None:
             "las_local_base_url": get_local_model(las_model, registry).endpoint() if las_llm_api == "local" else "",
         }
 
+        if args.model_assignment:
+            # Each benchmark uses an ordered prefix of the same lettered roster.
+            agents = max((t.get("agents", "ABC") for t in tasks), key=len)
+            planned = dict.fromkeys(agents, args.model)
+            assigned = (distinct_workers(planned, registry)
+                        if args.model_assignment == "full-heterogeneous" else planned)
+            settings.update(model_assignment=args.model_assignment, debate_models=assigned,
+                            worker_bindings={name: get_local_model(name, registry).manifest()
+                                             for name in dict.fromkeys(assigned.values())})
+
         history_tracker = AgentHistoryTracker()
         run.device = str(gate_scorer._device)
         configure_benchmark(run, args, settings, tasks, worker, router)
         run.save_router(
             lambda path: torch.save(gate_scorer._model.state_dict(), path),
             lambda path: gate_scorer._model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True), strict=True),
+            snapshots=snapshots,
         )
         for record in run.records.values():
             for row in record["stages"]:

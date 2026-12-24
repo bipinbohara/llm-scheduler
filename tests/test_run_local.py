@@ -190,7 +190,8 @@ def test_baseline_config_resumes_after_interruption(monkeypatch, tmp_path, local
         launch(monkeypatch, "configs/mbpp_local_baseline.yaml", *args, "--resume", run.name, "--max_tokens", 77)
 
 
-def test_las_config_uses_separate_router_and_strict_checkpoint(monkeypatch, tmp_path, local_endpoint, replies):
+@pytest.fixture
+def local_gate(tmp_path):
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
     from transformers import DistilBertConfig, DistilBertForSequenceClassification, DistilBertTokenizerFast
@@ -206,6 +207,13 @@ def test_las_config_uses_separate_router_and_strict_checkpoint(monkeypatch, tmp_
     model.save_pretrained(model_dir)
     checkpoint = tmp_path / "trained.pt"
     torch.save(model.state_dict(), checkpoint)
+    return model_dir, checkpoint, model
+
+
+def test_las_config_uses_separate_router_and_strict_checkpoint(monkeypatch, tmp_path, local_endpoint, replies, local_gate):
+    import torch
+
+    model_dir, checkpoint, model = local_gate
     monkeypatch.setattr(mbpp_las_distilbert, "load_mbpp_sanitized_tasks", fixture_tasks)
     out = tmp_path / "results"
     args = ("--output_dir", out, "--gate_model_name", model_dir, "--gate_threshold", 0,
@@ -593,3 +601,76 @@ def test_replay_math_population(monkeypatch, tmp_path, local_endpoint, replies, 
     path.write_text(json.dumps(saved))
     with pytest.raises(ValueError, match="math grader"):
         launch(monkeypatch, *args, "--resume", run.name, "--grade_only")
+
+
+def test_distinct_workers_reserve_first_choices_and_ignore_aliases():
+    from las_mbpp.local_models import LocalModel, distinct_workers
+
+    registry = {key: LocalModel(None, name) for key, name in (
+        ("A", "first"), ("alias", "FIRST"), ("B", "second"), ("C", "third"))}
+    planned = {"x": "A", "y": "alias", "z": "B"}
+    assert distinct_workers(planned, registry) == {"x": "A", "y": "C", "z": "B"}
+    assert planned["y"] == "alias"
+    with pytest.raises(BindingError, match="distinct"):
+        distinct_workers(dict(planned, extra="B"), registry)
+
+
+def test_pilot_grid_and_sample_guard():
+    import subprocess
+    from pathlib import Path
+
+    from las_mbpp.benchmarks import SIZES
+
+    script = Path(__file__).resolve().parents[1] / "scripts/run_pilot.sh"
+    result = subprocess.run(["bash", script, "--dry-run", "--samples", "2"], capture_output=True, text=True, check=True)
+    *lines, total = result.stdout.splitlines()
+    assert len(lines) == len(set(lines)) == 96 and "192 submissions" in total
+    for dataset in SIZES:
+        cells = [line.split() for line in lines if line.split()[1] == dataset]
+        assert [cell[0] for cell in cells[:2]] == ["original", "full-heterogeneous"]
+        assert [cell[2] for cell in cells[2:]] == list(LOCAL_MODELS)
+    for bad in ("0", "-1", "66"):
+        assert subprocess.run(["bash", script, "--dry-run", "--samples", bad], capture_output=True, check=False).returncode == 2
+
+
+def test_pilot_checks_assignments_votes_and_logs(tmp_path, monkeypatch, local_gate, local_endpoint, replies):
+    pytest.importorskip("openpyxl")
+    from las_mbpp.benchmarks import task_row
+    from las_mbpp.cli import pilot
+    from las_mbpp.workflows import submission
+
+    model_dir, checkpoint, _ = local_gate
+    monkeypatch.setenv("GATE_MODEL_NAME", str(model_dir))
+    monkeypatch.setenv("GATE_CHECKPOINT_PATH", str(checkpoint))
+    dataset = "hiddenbench-hidden"
+    task = task_row("case", "Choose.", "A", dataset=dataset, split="test", release_hash="pinned",
+                    agents=list("ABC"), facts=["private-fact-a", "private-fact-b", "private-fact-c"],
+                    options="AB", vote_mode="strict")
+    monkeypatch.setattr(submission, "load_tasks", lambda *a, **k: [task])
+    replies["content"] = lambda request: "A"
+    plan = {
+        "samples": 1, "selection": {dataset: {"items": [pilot.identity(task)], "rosters": [task["agents"]]}},
+        "config": {"llm_api": "local", "las_llm_api": "local", "model": MODEL, "las_model": ROUTER,
+                   "gate_threshold": 1, "task_concurrency": 1, "export_excel": True, "max_tokens": 64},
+    }
+    setup = pilot.prepare_workers(tmp_path, plan)
+    snapshots = {}
+    for arm, model, count in (("original", None, 1), ("full-heterogeneous", None, 3),
+                              ("homogeneous", next(iter(LOCAL_MODELS)), 1)):
+        directory = tmp_path / arm / dataset
+        pilot.run_cell(directory, plan, arm, model, dataset, setup, snapshots)
+        metrics = pilot.check_cell(directory, plan, arm, model, dataset)
+        assert metrics["models_seen"] == count and metrics["score"] == 1
+        report = json.loads((directory / "experiment.json").read_text())
+        calls = report["tasks"][0]["calls"]
+        for letter in "ABC":
+            own = [c for c in calls if c["agent_name"] == "debate_agent_" + letter]
+            assert {c["stage_name"] for c in own} == {"debate_initial", "debate_final", "vote_pre", "vote_post"}
+            assert len({c["reported_model"] for c in own}) == 1
+        assert (directory / "experiment.router.pth").samefile(tmp_path / "original" / dataset / "experiment.router.pth")
+    before = len(local_endpoint)
+    pilot.run_cell(directory, plan, arm, model, dataset, setup, snapshots)
+    assert len(local_endpoint) == before
+    (directory / "experiment.events.jsonl").write_text("")
+    with pytest.raises(ValueError, match="Empty"):
+        pilot.check_cell(directory, plan, arm, model, dataset)

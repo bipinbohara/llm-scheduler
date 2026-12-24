@@ -90,7 +90,7 @@ def collect_votes(task, client, model, rows=None):
                 continue  # A native early exit may leave part of the roster dormant.
         prompt = prior["agent_input"] if prior else task["description"] + evidence(task, agent, 0)
         result = model_node(
-            client, f"vote_{phase}", name, model=model,
+            client, f"vote_{phase}", name, model=task.get("debate_models", {}).get(agent, model),
             system_prompt=worker_system(task) + "\n\nFor the ballot, reply with exactly one listed choice label and no explanation.",
             user_prompt=prompt, ballot=prior["agent_output"] if prior else "",
         )
@@ -109,12 +109,17 @@ def run_submission(pipeline, *, task, client, model, **kwargs):
     # The execution graph never receives labels, test cases, checker paths or feasibility rules.
     public = {key: value for key, value in task.items() if key not in ("private", "checker")}
     trace = CURRENT.get()
+    if assignments := trace.run.settings.get("debate_models"):
+        public["debate_models"] = {agent: assignments[agent] for agent in task.get("agents", "ABC")}
     retries = trace.run.settings["format_retries"]
     attempts, all_rows = [], []
     voters = task.get("vote_mode") in ("measure", "strict")
     for index in range(retries + 1):
         trace.output_attempt = index + 1
         started = time.perf_counter()
+        if "debate_models" in public:
+            event("worker_assignment", output_attempt=index + 1, planned_model=model,
+                  mode=trace.run.settings["model_assignment"], assigned=public["debate_models"])
         votes = {}
         if voters:
             votes["pre"] = collect_votes(public, client, model)

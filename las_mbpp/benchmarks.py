@@ -74,8 +74,8 @@ def add_dataset_argument(parser):
     parser.add_argument("--probe", action="store_true", help="Check configured worker identities and exit.")
 
 
-def generation_args(parser, native_limit):
-    args = parser.parse_args()
+def generation_args(parser, native_limit, argv=None):
+    args = parser.parse_args(argv)
     if args.compare_profile and (not args.grade_only or not args.dataset.startswith("hiddenbench-")
                                  or args.vote_mode == "decision"):
         parser.error("--compare_profile needs --grade_only on HiddenBench with measured or strict votes")

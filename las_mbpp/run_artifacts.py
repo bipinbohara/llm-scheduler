@@ -163,7 +163,12 @@ class TracedClient:
             endpoint = next((settings.get(prefix + name + "_base_url") for name in ("local", "anthropic", "ark")
                              if settings.get(prefix + name + "_base_url")
                              and name in call["backend"].lower()), None)
-            if binding := settings.get(prefix + "binding"):
+            binding = settings.get(prefix + "binding")
+            if self.component == "workflow" and "worker_bindings" in settings:
+                binding = {**binding, **settings["worker_bindings"][model]}
+                call["planned_model"] = settings["model"]
+                endpoint = binding["endpoint"]
+            if binding:
                 call.update(served_model=binding["served_model"], tier=binding["tier"], timeout=binding["timeout"])
             call["endpoint_sha256"] = hashlib.sha256(endpoint.encode()).hexdigest() if endpoint else None
             call["backend"] = settings.get(prefix + "llm_api", call["backend"])
@@ -487,7 +492,7 @@ class RunArtifacts:
     def signature(self):
         return hashlib.sha256(json.dumps([self.settings, self.items], sort_keys=True).encode()).hexdigest()
 
-    def save_router(self, write_weights, load_weights):
+    def save_router(self, write_weights, load_weights, *, snapshots=None):
         from las_mbpp.checkpoints import checkpoint_identity
 
         path = self.file("router.pth")
@@ -498,8 +503,20 @@ class RunArtifacts:
             load_weights(path)
         else:
             # Snapshot before any task can start. This also upgrades legacy runs on resume.
-            atomic_write(path, write_weights)
-            data = checkpoint_identity(path, 0)
+            # One trained gate is reused by all cells in a sequential pilot. Keep each
+            # native snapshot path, but store the identical weights only once on disk.
+            key = self.settings.get("checkpoint", {}).get("sha256") if snapshots is not None else None
+            if key and key in snapshots:
+                source, digest = snapshots[key]
+                os.link(source, path)
+                data = checkpoint_identity(path, 0)
+                if data["sha256"] != digest:
+                    raise ValueError("Pilot router snapshot changed")
+            else:
+                atomic_write(path, write_weights)
+                data = checkpoint_identity(path, 0)
+                if key:
+                    snapshots[key] = path, data["sha256"]
             self.router_snapshot = {"file": path.name, "sha256": data["sha256"], "bytes": data["bytes"]}
         self.log("Router snapshot " + json.dumps(self.router_snapshot))
         self.refresh_progress()
