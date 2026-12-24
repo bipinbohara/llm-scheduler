@@ -198,7 +198,7 @@ def interrupted_calls(path, committed):
             raise ValueError("Cannot resume an identity failure")
         if "response" in call:
             continue
-        if sends and (not sends[-1]["retryable"] or len(sends) == 3 and not sends[-1].get("reconciled")):
-            raise ValueError(f"Unresolved or exhausted operation {cid}, cannot resend")
+        if sends and not sends[-1]["retryable"]:
+            raise ValueError(f"Unresolved operation {cid}, cannot resend")
         call["prior_work"] = sends
     return previous, calls

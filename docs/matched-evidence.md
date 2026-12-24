@@ -1,5 +1,15 @@
 # LAS matched profile evidence
 
+## Recovery, choice parsing and grade identity after PR #7
+
+| Requirement | Regression cases | Acceptance evidence |
+|---|---|---|
+| C08 | `test_broken_success_body_retries_same_request`, `test_malformed_envelope_budget_and_usage`, `test_bad_envelope_does_not_override_permanent_failure` | Keep a single operation and request across malformed replies. Charge every attempt, resume with the remaining budget and issue no fourth send after the third durable failure. Preserve permanent errors and the receipt requirement for uncertain delivery. |
+| C11 | `test_single_choice_rejects_competing_declarations`, `test_single_choice_allows_rationale_and_an_item_specific_key`, `test_conflicting_choices_repair_without_reference_feedback` | Public checks, ballot parsing and private scoring reject conflicting labels. Two public repairs can produce a valid wrong answer. Only the final submission is scored. |
+| C18 | `test_grade_and_replay_provenance` | Export and replay reject foreign original grade metadata. Export also checks replay counts, dataset, release, grader, version, metric, run, item and sealed attempt. The contract asset digest and native release digest remain distinct. |
+
+These checks use scripted local responses. They do not require the trained gate or execute generated programs.
+
 ## Scoring and reconciliation after PR #6
 
 These offline tests exercise synthetic inputs. The checkpoint and grading fixtures establish the reporting behavior only. Actual trained decisions, isolated code scores and the researcher's local tariff still need validation.

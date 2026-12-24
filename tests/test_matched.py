@@ -75,6 +75,8 @@ def wire(monkeypatch):
         )
         if hasattr(state, "edit_reply"):
             state.edit_reply(payload, reply)
+        if getattr(state, "raw_bodies", None):
+            return httpx.Response(status, content=state.raw_bodies.pop(0))
         return httpx.Response(status, json=reply)
 
     client = httpx.Client
@@ -103,6 +105,23 @@ def test_matched_transport(wire, statuses, attempts, ok):
     wire.statuses = statuses
     assert chat()["ok"] is ok
     assert len(wire.sent) == attempts
+
+
+@pytest.mark.parametrize("body", [b"", b"{bad json", b"[]"])
+def test_broken_success_body_retries_same_request(wire, body):
+    wire.raw_bodies = [body]
+    result = chat()
+    assert result["ok"] and result["attempts"] == 2
+    assert len(wire.sent) == 2 and wire.sent[0] == wire.sent[1]
+
+
+def test_bad_envelope_does_not_override_permanent_failure(wire):
+    wire.edit_reply = lambda _, reply: reply.update(choices=[], prompt_clipped=True)
+    assert chat()["failure_category"] == "prompt_clipped"
+    wire.edit_reply = lambda _, reply: reply.update(choices=[], model="wrong")
+    with pytest.raises(BindingError):
+        chat()
+    assert len(wire.sent) == 2
 
 
 def test_injected_cap_or_swapped_model(wire, monkeypatch):
@@ -474,6 +493,63 @@ def test_interrupted_retry_resumes_remaining_budget(tmp_path, wire, monkeypatch)
     assert [r["ordinal"] for r in work[:3]] == [1, 2, 3]
     assert len({r["call_id"] for r in work[:3]}) == 1 and work[2]["recovered"]
     assert work[0]["abandoned"] and work[1]["predecessor"] == work[0]["work_id"]
+
+
+@pytest.mark.parametrize("bad,interrupt_at", [(1, None), (2, 1), (3, 2), (3, 3)])
+def test_malformed_envelope_budget_and_usage(tmp_path, wire, monkeypatch, bad, interrupt_at):
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    report.update(cells=report["cells"][:1], planned=1)
+
+    def malformed(_, reply):
+        if len(wire.sent) <= bad:
+            reply["choices"] = [] if len(wire.sent) % 2 else [dict(message=None, finish_reason="stop")]
+
+    wire.edit_reply = malformed
+    if interrupt_at:
+        observe = local_models.observe_http_result
+
+        def interrupt(*args, **kwargs):
+            observe(*args, **kwargs)
+            if len(wire.sent) == interrupt_at:
+                raise KeyboardInterrupt
+
+        with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+            m.setattr(local_models, "observe_http_result", interrupt)
+            matrix.execute(report, root, tmp_path / "fixture")
+        assert len(wire.sent) == interrupt_at
+    matrix.execute(report, root, tmp_path / "fixture")
+    count = len(wire.sent)
+    matrix.execute(report, root, tmp_path / "fixture")
+    assert len(wire.sent) == count
+    analysis.export(root, report)
+    work = [r for r in analysis.read_rows(root / "analysis/requests.jsonl") if r["role"] == "debate_initial"]
+    assert len(work) == min(3, bad + 1)
+    assert len({w["call_id"] for w in work}) == len({w["wire_sha256"] for w in work}) == 1
+    assert len({w["work_id"] for w in work}) == len(work)
+    for i, w in enumerate(work):
+        assert (w["ordinal"], w["remaining"], w["raw_total_tokens"]) == (i + 1, 2 - i, 130)
+        assert w["predecessor"] == (work[i - 1]["work_id"] if i else None)
+        assert w["error_class"] == ("malformed_response" if i < bad else None)
+    assert work[-1]["exhausted"] == (bad == 3)
+    assert work[-1]["recovered"] == (bad < 3)
+    task, = analysis.read_rows(root / "analysis/tasks.jsonl")
+    assert task["output_attempt"] == 1
+    assert task["status"] == ("failed" if bad == 3 else "sealed")
+
+
+@pytest.mark.parametrize("dataset", ["mmlu", "medxpertqa-text"])
+def test_conflicting_choices_repair_without_reference_feedback(wire, dataset):
+    task, _ = sample(dataset)
+    task["options"] = "ABCD"
+    wire.action = "early_exit"
+    wire.responses = ["A.\nFinal answer: B", "ignored", "Choice: A\nFinal answer: B", "C"]
+    result, _ = invoke(task, Gate(1), "original")
+    assert [s for s, _, _ in wire.sent] == ["debate_initial", "router_decision", "format_repair", "format_repair"]
+    assert not any("label-canary" in str(request) for _, _, request in wire.sent)
+    assert [a["retry_scheduled"] for a in result[3]["output_attempts"]] == [True, True, False]
+    assert result[2] == "C"
+    task["private"] = dict(label="B")
+    assert scoring.grade(task, result[2])["correct"] is False
 
 
 def test_interrupted_after_seal(tmp_path, wire, monkeypatch):
@@ -924,6 +1000,52 @@ def test_sealed_replay_marks_parser_drift(tmp_path, wire, monkeypatch):
     analysis.export(root, report)
     for row in analysis.read_rows(root / "analysis/tasks.jsonl"):
         assert row["retry_policy_changed"] and row["score"] is None
+
+
+def test_grade_and_replay_provenance(tmp_path, wire, monkeypatch):
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    cell = report["cells"][0]
+    cell["rule"]["assets_sha256"] = "contract-assets"
+    report.update(cells=[cell], planned=1, tracks={cell["track"]: dict(release_hash="fixture")})
+    matrix.execute(report, root, tmp_path / "fixture")
+    path = matrix.cell_path(root, cell)
+    grade_file = path / "experiment.grades.jsonl"
+    replay_file = path / "experiment.replay.json"
+    grade, = analysis.read_rows(grade_file)
+    analysis.export(root, report)
+    task, = analysis.read_rows(root / "analysis/tasks.jsonl")
+    assert task["reference_ref"] == grade["reference_ref"] == ["fixture", "fixture"]
+    assert task["assets_sha256"] == "contract-assets"
+    with pytest.raises(ValueError, match="release"):
+        analysis.export(root, dict(report, tracks={cell["track"]: dict(release_hash="other")}))
+
+    # A valid replay must never hide a mismatched original grade.
+    matrix.execute(report, root, tmp_path / "fixture", replay=True)
+    replay = json.loads(replay_file.read_text())
+    for field, value in {
+        "split": "train", "reference_ref": ["fixture", "nonexistent"],
+        "metric": "foreign_metric", "scorer_version": "a" * 64, "parser_version": "b" * 64,
+        "artifact_hash": "other", "task_attempt_id": "other",
+    }.items():
+        grade_file.write_bytes(journals.json_line(dict(grade, **{field: value})))
+        with pytest.raises(ValueError, match="grade"):
+            analysis.export(root, report)
+        with pytest.raises(ValueError, match="grade"):
+            matrix.execute(report, root, tmp_path / "fixture", replay=True)
+    grade_file.write_bytes(journals.json_line(grade))
+    for field in ("dataset", "release_hash", "grader_method", "metric", "signature", "run_id",
+                  "code_sha256", "selected", "submitted", "graded"):
+        replay_file.write_text(json.dumps(dict(replay, **{field: "a" * 64})))
+        with pytest.raises(ValueError, match="grade|replay"):
+            analysis.export(root, report)
+    for field in ("metric", "reference_ref", "artifact_hash", "scorer_version", "task_attempt_id"):
+        entry = dict(replay["grades"][0], **{field: "other"})
+        replay_file.write_text(json.dumps(dict(replay, grades=[entry])))
+        with pytest.raises(ValueError, match=field):
+            analysis.export(root, report)
+    replay_file.write_text(json.dumps(replay))
+    analysis.export(root, report)
+    assert len(wire.sent) == 2
 
 
 def test_offline_output_preflight(tmp_path, wire, monkeypatch):
