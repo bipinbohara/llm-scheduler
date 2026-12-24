@@ -904,6 +904,7 @@ class RunArtifacts:
     def replay(self, tasks, compare_profile=None):
         """Reconstruct a selected cohort without loading a model or modifying its inference journal."""
         from las_mbpp.benchmarks import SELECTED_GRADES
+        from las_mbpp.evaluation import grader_metadata
         from las_mbpp.releases import sha256
         from las_mbpp.scoring import grade_prediction
 
@@ -933,7 +934,9 @@ class RunArtifacts:
             results = []
             # Standalone code grades follow submission order. PRM and planning follow the selection.
             cohort = tasks
+            runtime = {}
             if self.dataset in PLUS_NAMES:
+                runtime = grader_metadata(True)
                 by_id = {(t["split"], t["task_id"]): t for t in tasks}
                 cohort = [by_id[key] for key in self.records]
             selected_grades = self.dataset in SELECTED_GRADES and method != "math-verify"
@@ -975,7 +978,7 @@ class RunArtifacts:
             if sha256(source) != digest:
                 raise ValueError("Source journal changed during replay")
             output = self.file("replay.json")
-            report = {"source": str(source), "source_sha256": digest, **self.provenance,
+            report = {"source": str(source), "source_sha256": digest, **self.provenance, **runtime,
                       "dataset": self.dataset, "release_hash": tasks[0].get("release_hash"), "grader_method": method,
                       "selected": len(tasks), "submitted": len(records), "graded": len(results),
                       "metrics": metrics, "grades": [

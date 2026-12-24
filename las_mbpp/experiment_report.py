@@ -181,6 +181,7 @@ def plus_reports(run_id, settings, items, records, source_sha256, grades, replay
     """Base and augmented pass@1 on the same selected keys and committed programs."""
     profile = settings.get("matched") or {}
     checkpoint = settings.get("checkpoint") or {}
+    runtime = replay if replay is not None else settings
     metadata = dict(
         run_id=run_id, dataset=settings["dataset"], workflow=settings["workflow"],
         model=settings["model"], las_model=settings.get("las_model"),
@@ -190,6 +191,10 @@ def plus_reports(run_id, settings, items, records, source_sha256, grades, replay
         checkpoint={k: checkpoint[k] for k in ("condition", "seed", "sha256", "load_outcome") if k in checkpoint},
         source_sha256=source_sha256, grade_source="replay" if replay is not None else "original",
         original_grader_image=settings.get("grader_image"),
+        original_grader_backend=settings.get("grader_backend"),
+        original_grader_runtime=settings.get("grader_runtime", settings.get("grader_image")),
+        grader_backend=runtime.get("grader_backend"),
+        grader_runtime=runtime.get("grader_runtime", runtime.get("grader_image")),
     )
     regraded = {(r["item"]["split"], r["item"]["task_id"]): r for r in replay["grades"]} if replay else {}
     rows = {"base": [], "augmented": []}

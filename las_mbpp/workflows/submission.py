@@ -7,7 +7,7 @@ import time
 from importlib.metadata import version
 
 from las_mbpp.benchmarks import PLUS_NAMES, SELECTED_GRADES, SIZES, load_tasks
-from las_mbpp.evaluation import probe_grader
+from las_mbpp.evaluation import grader_metadata
 from las_mbpp.experiment_report import call_metrics
 from las_mbpp.local_models import LocalChatClient, get_local_model
 from las_mbpp.prompts import evidence, worker_system
@@ -84,7 +84,7 @@ def configure_benchmark(run, args, settings, tasks, worker, router=None):
         if version("evalplus") != "0.3.1" or not callable(sanitize):
             raise RuntimeError("Expected EvalPlus 0.3.1 sanitizer")
     if dataset in PLUS_NAMES or dataset in ("mbpp", "humaneval"):
-        settings["grader_image"] = probe_grader(dataset in PLUS_NAMES)
+        settings.update(grader_metadata(dataset in PLUS_NAMES))
     run.configure(settings, tasks)
 
 

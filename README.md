@@ -76,5 +76,5 @@ See [architecture and command inventory](docs/architecture.md) for local inferen
 ## Notes
 
 - MBPP tasks are loaded from `google-research-datasets/mbpp` via Hugging Face `datasets`.
-- Local evaluation executes generated Python code against MBPP tests. Run in an isolated environment.
+- Python submissions require a working [Docker or Linux Bubblewrap sandbox](docs/matched-local.md#isolated-python-grading). The runner checks isolation before grading.
 - `run_multi_agent_mbpp.py` and `run_multi_agent_mbpp_las.py` remain as backward-compatible wrappers.

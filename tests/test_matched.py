@@ -458,7 +458,7 @@ def test_matched_plus_reports_by_condition(tmp_path, wire, monkeypatch, track):
         return [[row]]
 
     monkeypatch.setattr(las, "select_tasks", select)
-    monkeypatch.setattr(submission, "probe_grader", lambda plus: "synthetic-fixture-no-execution")
+    monkeypatch.setattr("las_mbpp.evaluation.probe_grader", lambda plus: "synthetic-fixture-no-execution")
     monkeypatch.setattr(scoring, "grade_plus", lambda *a: {
         "base": dict(status="pass", passed=1, total=1), "plus": dict(status="fail", passed=0, total=1),
     })

@@ -8,6 +8,8 @@ import hashlib
 import inspect
 import json
 import os
+import resource
+import socket
 import sys
 import traceback
 from importlib.metadata import version
@@ -132,6 +134,14 @@ def prepare_plus():
     if source.count(pattern) != 1:
         raise RuntimeError("Unexpected EvalPlus find_zero implementation")
     patched = source.replace(pattern, pattern.replace("continue", "exact_match = True"))
+    # EvalPlus fast_check re-raises its per-input alarm into a catch-all that
+    # reports FAIL. Preserve the evaluator's TIMEOUT status and the zero score.
+    failure = "except BaseException:\n            stat.value = _FAILED"
+    if patched.count(failure) != 1:
+        raise RuntimeError("Unexpected EvalPlus failure handler")
+    patched = "from evalplus.eval.utils import TimeoutException\n" + patched.replace(
+        failure, "except TimeoutException:\n            stat.value = _TIMEOUT\n        " + failure
+    )
     exec(compile(patched, execute.__code__.co_filename, "exec"), vars(evaluator))
     return check_correctness
 
@@ -153,10 +163,23 @@ def grade_plus(dataset, problem, code):
                     "total": len(problem[suite + "_input"])} for suite in ("base", "plus")}
 
 
-if __name__ == "__main__":
-    if (os.getuid() != 65534 or not os.statvfs("/").f_flag & os.ST_RDONLY
-            or set(os.listdir("/sys/class/net")) != {"lo"}):
+def check_sandbox(backend):
+    if backend == "bwrap":
+        # Apply hard limits inside the namespace before reading any submission.
+        for kind, limit in ((resource.RLIMIT_AS, 4 * 1024**3), (resource.RLIMIT_NPROC, 128),
+                            (resource.RLIMIT_FSIZE, 1024**3), (resource.RLIMIT_CORE, 0),
+                            (resource.RLIMIT_CPU, 180)):
+            resource.setrlimit(kind, (limit, limit))
+    status = Path("/proc/self/status").read_text().splitlines()
+    if (backend not in {"docker", "bwrap"} or os.getuid() != 65534 or os.getgid() != 65534
+            or not os.statvfs("/").f_flag & os.ST_RDONLY or not os.access("/tmp", os.W_OK)
+            or {name for _, name in socket.if_nameindex()} != {"lo"}
+            or "CapEff:\t0000000000000000" not in status or "NoNewPrivs:\t1" not in status):
         raise RuntimeError("Missing sandbox controls")
+
+
+if __name__ == "__main__":
+    check_sandbox(sys.argv[1])
     request = json.load(sys.stdin)
     with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
         if "probe" in request:

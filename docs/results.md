@@ -36,7 +36,9 @@ Each pair uses the same selected tasks. Compare `pass_at_1` and `passed` out of 
 
 Invalid submissions, terminal provider failures and method timeouts score zero. A missing submission, grader fault or replay requiring fresh inference withholds the full score (`null`). Review `unresolved` and the individual statuses. A new `--grade_only` replay writes `experiment.replay.base.json` and `experiment.replay.augmented.json` separately. Original grades and paired files stay intact.
 
-To generate the original pair for one or more **finished** older runs, pass the directories containing `run_config.json`. This reads the sealed task and grade journals under the run lock. It needs no model, checkpoint, Docker runtime or inference request. It refuses a torn, incomplete or inconsistent source.
+Check `grader_backend` and `grader_runtime` in each report. Docker records its immutable image ID. Bubblewrap records a `bwrap:` fingerprint of the launch arguments, worker source, Bubblewrap and Python binaries, interpreter version and grading mode. This fingerprint does not cover every installed library. The `original_grader_*` fields preserve the original run's identity even when replay uses a different backend. Older runs may lack this information.
+
+To generate the original pair for one or more **finished** older runs, pass the directories containing `run_config.json`. This reads the sealed task and grade journals under the run lock. It needs no model, checkpoint, grading runtime or inference request. It refuses a torn, incomplete or inconsistent source.
 
 ```bash
 python -m las_mbpp.cli.plus_reports /path/to/mbpp-plus/run /path/to/humaneval-plus/run

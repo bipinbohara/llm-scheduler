@@ -30,12 +30,34 @@ Run the following offline control with `GATE` pointing to the payload. It verifi
 LAS_TEST_TRAINED_GATE="$GATE" python -m pytest -q tests/test_matched.py::test_trained_gate_routes
 ```
 
-Use the native Docker daemon on `/var/run/docker.sock`. On an authorized setup host with the required images and packages available, prepare the isolated grader once. The native build can download dependencies. Omit this setup step when the pinned image is already prepared and set `LAS_EVALPLUS_IMAGE` to its immutable local image ID. Offline checks never build or pull.
+### Isolated Python grading
+
+Use the same backend for setup, preflight and the campaign. By default `LAS_GRADER_BACKEND=auto` selects Docker when `LAS_EVALPLUS_IMAGE` is set or `/var/run/docker.sock` exists. Otherwise it selects Bubblewrap. A failed probe blocks grading. No candidate runs directly in the runner, and there is no retry on another backend.
+
+**Docker.** Use the native daemon on `/var/run/docker.sock`. The following one-time setup can download the pinned Python base and build the EvalPlus image. If both images are already prepared, set `LAS_EVALPLUS_IMAGE` to the local EvalPlus image ID (`sha256:` followed by 64 lowercase hex digits) and skip the build. Offline checks never build or pull.
 
 ```bash
-export LAS_EVALPLUS_IMAGE="$(env -u LAS_OFFLINE python -c 'from las_mbpp.evaluation import probe_grader; probe_grader(); print(probe_grader(True))')"
-python -m pytest -q
+export LAS_GRADER_BACKEND=docker
+image=$(env -u LAS_OFFLINE -u LAS_EVALPLUS_IMAGE python -c 'from las_mbpp.evaluation import probe_grader; probe_grader(); print(probe_grader(True))')
+export LAS_EVALPLUS_IMAGE="$image"
 ```
+
+**Bubblewrap.** On Linux, install the distribution's `bubblewrap` package with support for unprivileged user namespaces and `--disable-userns` (tested with 0.11.1). Use the Python 3.12 environment above with the pinned EvalPlus packages. Keep credentials, datasets and run directories outside the Python installation and virtual environment. The sandbox mounts system libraries and the two Python prefixes read-only. It clears inherited environment variables and uses a private process namespace, network and scratch storage.
+
+```bash
+export LAS_GRADER_BACKEND=bwrap
+```
+
+Both backends check UID and GID 65534, zero effective capabilities, no new privileges, a read-only root and loopback-only networking before reading a submission. Each grade gets fresh scratch space. Docker limits the container to one CPU, 4 GiB and 128 processes. Bubblewrap uses Linux resource limits of 4 GiB address space and 180 CPU seconds per process, a 128-process limit per real UID, 1 GiB per file and no core dumps. Use Docker when you require aggregate container limits. The runner bounds output to 1 MiB and gives each EvalPlus grade 180 seconds of wall time.
+
+Run these checks in the chosen environment. The probe verifies the pinned evaluator source and package versions. The full tests use the prepared releases and the external gate.
+
+```bash
+python -c 'from las_mbpp.evaluation import grader_metadata; print(grader_metadata(False)); print(grader_metadata(True))'
+LAS_TEST_TRAINED_GATE="$GATE" python -m pytest -q
+```
+
+### Model deployments
 
 For local deployment supply the six environment prefixes in `las_mbpp/local_models.py` with suffix `_BASE_URL` and optional `_API_KEY`. Alternatively set `LAS_WORKERS` to a protected JSON file mapping six unique aliases to objects with `model` (the exact full ID), `base_url` (private IP literal including the API prefix), and optionally `api_key_env`, `revision`, `template_sha256`, `precision`, `context`, `enforced_limit` and `load` (a description of concurrent server load). Never put keys in URLs. The deployment ID hashes the endpoint, model and declared metadata. Model echo checks cannot authenticate a server's weights.
 
