@@ -22,12 +22,42 @@ umask 077
 
 Provide the full gate payload separately if the checkout has only the pointer. Set `GATE` to that file. Its required length is 267,862,925 bytes and SHA-256 is `048d96c3f550deae2f3b1ce2a65fa9129de361ac16ab8877eb8ac6fef6c4024d`. Cache the tokenizer and two-label base model for `distilbert-base-uncased` before offline use. Preflight checks the digest, strict load, forward pass and native threshold decision. It uses a local fixture if the gate requests a scheduler decision. Training overlap and transfer to each non-code track remain unknown.
 
-Use the native Docker daemon on `/var/run/docker.sock`. On an authorized setup host with the required images and packages available, prepare the isolated grader once. The native build can download dependencies. Omit this setup step when the pinned image is already prepared and set `LAS_EVALPLUS_IMAGE` to its immutable local image ID. Offline checks never build or pull.
+The [upstream Git LFS file](https://github.com/YoshuaDavy/LLM-as-Scheduler/blob/2cb8183c4f0688758859384e8cda0f652f17b010/artifacts/gate/best_model_state.pt) has the same pinned object ID. If the fork lacks the object, use the upstream file download during asset preparation. Store the payload outside version control and keep the pointer intact. The tested base and tokenizer revision was `12040accade4e8a0f71eabdb258fecc2e7e948be`. Set `HF_HOME` to the prepared cache if it is outside the default location.
+
+Run the following offline control with `GATE` pointing to the payload. It verifies the pin before loading weights, exercises both sides of the native threshold and traces early exit and continued debate. The classifier is real. Local fixtures supply the worker replies and scheduler actions. No code is executed by the grader in this control.
 
 ```bash
-export LAS_EVALPLUS_IMAGE="$(env -u LAS_OFFLINE python -c 'from las_mbpp.evaluation import probe_grader; probe_grader(); print(probe_grader(True))')"
-python -m pytest -q
+LAS_TEST_TRAINED_GATE="$GATE" python -m pytest -q tests/test_matched.py::test_trained_gate_routes
 ```
+
+### Isolated Python grading
+
+Use the same backend for setup, preflight and the campaign. By default `LAS_GRADER_BACKEND=auto` selects Docker when `LAS_EVALPLUS_IMAGE` is set or `/var/run/docker.sock` exists. Otherwise it selects Bubblewrap. A failed probe blocks grading. No candidate runs directly in the runner, and there is no retry on another backend.
+
+**Docker.** Use the native daemon on `/var/run/docker.sock`. The following one-time setup can download the pinned Python base and build the EvalPlus image. If both images are already prepared, set `LAS_EVALPLUS_IMAGE` to the local EvalPlus image ID (`sha256:` followed by 64 lowercase hex digits) and skip the build. Offline checks never build or pull.
+
+```bash
+export LAS_GRADER_BACKEND=docker
+image=$(env -u LAS_OFFLINE -u LAS_EVALPLUS_IMAGE python -c 'from las_mbpp.evaluation import probe_grader; probe_grader(); print(probe_grader(True))')
+export LAS_EVALPLUS_IMAGE="$image"
+```
+
+**Bubblewrap.** On Linux, install the distribution's `bubblewrap` package with support for unprivileged user namespaces and `--disable-userns` (tested with 0.11.1). Use the Python 3.12 environment above with the pinned EvalPlus packages. Keep credentials, datasets and run directories outside the Python installation and virtual environment. The sandbox mounts system libraries and the two Python prefixes read-only. It clears inherited environment variables and uses a private process namespace, network and scratch storage.
+
+```bash
+export LAS_GRADER_BACKEND=bwrap
+```
+
+Both backends check UID and GID 65534, zero effective capabilities, no new privileges, a read-only root and loopback-only networking before reading a submission. Each grade gets fresh scratch space. Docker limits the container to one CPU, 4 GiB and 128 processes. Bubblewrap uses Linux resource limits of 4 GiB address space and 180 CPU seconds per process, a 128-process limit per real UID, 1 GiB per file and no core dumps. Use Docker when you require aggregate container limits. The runner bounds output to 1 MiB and gives each EvalPlus grade 180 seconds of wall time.
+
+Run these checks in the chosen environment. The probe verifies the pinned evaluator source and package versions. The full tests use the prepared releases and the external gate.
+
+```bash
+python -c 'from las_mbpp.evaluation import grader_metadata; print(grader_metadata(False)); print(grader_metadata(True))'
+LAS_TEST_TRAINED_GATE="$GATE" python -m pytest -q
+```
+
+### Model deployments
 
 For local deployment supply the six environment prefixes in `las_mbpp/local_models.py` with suffix `_BASE_URL` and optional `_API_KEY`. Alternatively set `LAS_WORKERS` to a protected JSON file mapping six unique aliases to objects with `model` (the exact full ID), `base_url` (private IP literal including the API prefix), and optionally `api_key_env`, `revision`, `template_sha256`, `precision`, `context`, `enforced_limit` and `load` (a description of concurrent server load). Never put keys in URLs. The deployment ID hashes the endpoint, model and declared metadata. Model echo checks cannot authenticate a server's weights.
 
@@ -95,7 +125,7 @@ For new runs, `run_config.json.settings.release_hash` identifies the native rele
 * One task runs at a time. Final debate retains native parallelism. Client read timeout and answer acceptance cutoff are 300 seconds per send with no extra grace. The response is consumed before acceptance, so a streaming or delayed body can finish later and still contribute usage. This is not a hard wall-clock cancellation. MASRouter uses 120-second reads except 300 for Scheduling. EvoRouter uses a 300-second deadline and 30-second drain. No cross-client latency or reliability ranking follows.
 * A fully received successful HTTP response with invalid JSON, an empty choices array or a malformed message uses the same transport operation and identical request. Every send retains its own usage and consumes one of three attempts, including across restarts. A lost reply still needs reconciliation. A wrong model or clipped prompt stops recovery.
 * A valid envelope containing an empty public answer or invalid syntax uses the submitting role's public-format repair path. The two additional format attempts have distinct call IDs. An exhausted transport never triggers a format retry. Native LAS testing and correction remain algorithm steps. Unknown server work, conflicting counters and absent prices prevent completeness claims.
-* MMLU and MedXpertQA accept one bare or designated choice from the item's labels. An isolated `A.` or `Choice: A` alongside `Final answer: B` is ambiguous. A sentence such as `A is unlikely.` can accompany one designation. Ordinary ballots use the same check. The answer key stays private and a valid wrong answer gets no repair.
+* MMLU and MedXpertQA accept one legal label. A declaration repeating that label confirms the choice. For example, `Final answer: C` followed by `I choose option C.` is valid and still graded against the private key. With a designated B, the same second line is a terminal conflict. Seal it with zero credit and move on without a format repair. Ordinary ballots use the same rule per voter. Rationale such as `C is wrong.` can accompany a designated B. Other malformed syntax retains the bounded repair path. Replay flags changes to repair eligibility, even if both grades are zero.
 * The matched wire schema allows model, text messages, temperature and the Qwen thinking flag. Unknown generation extensions are rejected before dispatch. A reported clipped prompt is an input failure. A length finish is an output truncation. A normal stop with empty public content goes through the submitting role's syntax check.
 
 ## Native records and reference mapping
@@ -138,7 +168,17 @@ A redacted example follows. Each line represents the same send in a different sc
 {"work_id":"w1","input_tokens":100,"raw_output_tokens":30,"raw_total_tokens":130}
 ```
 
-With an additional unmetered send the known total is 130, coverage is 1/2 and complete total is null. Reasoning already included in output stays there. A provider total without both components is preserved with incomplete triple coverage. No classifier tokens are included.
+With an additional unmetered send the known total is 130, coverage is 1/2 and complete total is null. Reasoning already included in output stays there. A reported total with a missing component is usable only if it is at least the known component. Triple coverage stays incomplete. No classifier tokens are included.
+
+Each new HTTP result and each rebuilt `analysis/requests.jsonl` row records three diagnostics.
+
+| Field | Meaning |
+|---|---|
+| `reported_total_tokens` | Provider's integer total, preserved even if inconsistent |
+| `computed_total_tokens` | Sum of independently valid input and raw output measurements |
+| `total_tokens_difference` | Reported minus computed, or null when either side is unavailable |
+
+For 100 input, 30 output and 131 reported, the diagnostics are 131, 130 and +1. Keep both components, set `usage_source` to `conflict` and withhold the canonical `raw_total_tokens` and token-based cost. A missing report permits an exact derived sum. Conflicting aliases invalidate the affected component and total. The diagnostics never add to usage. Rollups count conflicts and numeric mismatches separately. Call coverage requires every attempt for that field, including failed sends. Rebuild from raw HTTP records to apply these rules to older campaigns.
 
 ## Offline valuation
 

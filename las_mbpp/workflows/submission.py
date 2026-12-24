@@ -7,11 +7,11 @@ import time
 from importlib.metadata import version
 
 from las_mbpp.benchmarks import PLUS_NAMES, SELECTED_GRADES, SIZES, load_tasks
-from las_mbpp.evaluation import probe_grader
+from las_mbpp.evaluation import grader_metadata
 from las_mbpp.experiment_report import call_metrics
 from las_mbpp.local_models import LocalChatClient, get_local_model
 from las_mbpp.prompts import evidence, worker_system
-from las_mbpp.scoring import ballot, grade, stage_check, subprocess_grade
+from las_mbpp.scoring import CHOICE_CONFLICT, ballot_result, grade, stage_check, subprocess_grade
 from las_mbpp.telemetry import CURRENT, event, model_node
 
 
@@ -84,7 +84,7 @@ def configure_benchmark(run, args, settings, tasks, worker, router=None):
         if version("evalplus") != "0.3.1" or not callable(sanitize):
             raise RuntimeError("Expected EvalPlus 0.3.1 sanitizer")
     if dataset in PLUS_NAMES or dataset in ("mbpp", "humaneval"):
-        settings["grader_image"] = probe_grader(dataset in PLUS_NAMES)
+        settings.update(grader_metadata(dataset in PLUS_NAMES))
     run.configure(settings, tasks)
 
 
@@ -113,11 +113,12 @@ def collect_votes(task, client, model, rows=None):
             )
             CURRENT.get().repair_of = None
             eligible = result["ok"] and result["finish_reason"] != "length"
-            label = ballot(result["output_text"], task["options"]) if eligible else None
+            label, conflict = ballot_result(result["output_text"], task["options"]) if eligible else (None, False)
             previous = result.get("_trace_call_id")
             attempts.append(dict(ordinal=ordinal, call_id=previous, label=label,
-                                 retry_reason="invalid_ballot" if eligible and not label else None))
-            if label or not eligible:
+                                 retry_reason="invalid_ballot" if eligible and not label and not conflict else None,
+                                 conflicting_choices=conflict))
+            if label or not eligible or conflict:
                 break
         votes.append(dict(agent=agent, label=label, attempts=attempts, error=result["error"], call_id=previous,
                           timed_out=result.get("failure_category") == "timeout",
@@ -198,7 +199,7 @@ def run_submission(pipeline, *, task, client, model, **kwargs):
         vote_errors = sum(bool(v["error"]) for group in votes.values() for v in group)
         failed = (any(not c["ok"] and c["stage_name"] not in ("vote_pre", "vote_post") for c in calls)
                   or any(row.get("api_error") for row in rows))
-        retry = bool(reason and index < retries and not failed)
+        retry = bool(reason and reason != CHOICE_CONFLICT and index < retries and not failed)
         snapshot = dict(index=index + 1, prediction=artifact, output_format_error=reason, retry_scheduled=retry,
                         producer_call_id=producer, elapsed_seconds=time.perf_counter() - started,
                         votes=votes, execution_error=failed, vote_errors=vote_errors, usage=call_metrics(calls),

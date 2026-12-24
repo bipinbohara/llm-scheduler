@@ -1,11 +1,15 @@
-"""Run Python submissions in a disposable, independently probed Docker runtime."""
+"""Grade Python submissions in a fresh, independently probed Docker or Bubblewrap sandbox."""
 
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
+import sys
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -19,6 +23,37 @@ PLUS_BUILD = f"""FROM {BASE}
 RUN --mount=type=secret,id=ca PIP_CERT=/run/secrets/ca pip install --no-cache-dir evalplus==0.3.1 datasets==3.6.0 huggingface-hub==0.36.2 loguru==0.7.3
 """
 DOCKER = ["docker", "--host=unix:///var/run/docker.sock"]
+WORKER_SOURCE = Path(__file__).with_name("code_grader.py")
+
+
+def _bubblewrap_command():
+    """Expose only the interpreter and its runtime, never the campaign or host home."""
+    executable = shutil.which("bwrap", path=os.defpath)
+    if sys.platform != "linux" or not executable:
+        raise RuntimeError("Bubblewrap grading needs Linux and bwrap on the system PATH")
+    command = [
+        executable, "--unshare-all", "--unshare-user", "--disable-userns",
+        "--die-with-parent", "--new-session", "--clearenv",
+        "--uid", "65534", "--gid", "65534", "--cap-drop", "ALL",
+        "--size", str(2 * 1024**3), "--tmpfs", "/tmp", "--proc", "/proc",
+        "--dev", "/dev", "--size", str(64 * 1024**2), "--tmpfs", "/dev/shm",
+    ]
+    paths = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/alternatives"]
+    for prefix in sorted({Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()}):
+        if prefix.is_relative_to("/usr"):
+            continue
+        if (prefix in (Path("/tmp"), Path("/var")) or Path.home().is_relative_to(prefix)
+                or Path.cwd().is_relative_to(prefix)):
+            raise RuntimeError("Use a separate Python runtime for Bubblewrap grading")
+        paths.append(str(prefix))
+    for path in paths:
+        if Path(path).exists():
+            command.extend(["--ro-bind", path, path])
+    return [*command, "--remount-ro", "/proc", "--remount-ro", "/", "--chdir", "/tmp",
+            "--setenv", "HOME", "/tmp", "--setenv", "PATH", os.defpath, "--setenv", "LC_ALL", "C.UTF-8",
+            "--setenv", "OPENBLAS_NUM_THREADS", "1", "--setenv", "OMP_NUM_THREADS", "1",
+            "--setenv", "MKL_NUM_THREADS", "1", "--", sys.executable, "-IB", "-c",
+            WORKER_SOURCE.read_text(), "bwrap"]
 
 
 @contextmanager
@@ -31,6 +66,9 @@ def grader_lease():
 
 
 def _invoke(image, data, timeout):
+    payload = json.dumps(data, allow_nan=False).encode()
+    if image.startswith("bwrap:"):
+        return _exchange(_bubblewrap_command(), payload, timeout, env={"PATH": os.defpath})
     command = [
         *DOCKER, "create", "--rm", "-i", "--label=las-grader", "--pull=never", "--network=none",
         "--read-only", "--user=65534:65534", "--cap-drop=ALL", "--security-opt=no-new-privileges",
@@ -38,22 +76,22 @@ def _invoke(image, data, timeout):
         "--tmpfs=/tmp:size=2g,noexec,nosuid,nodev", "--ulimit=fsize=1073741824",
         "--workdir=/tmp", "-e", "HOME=/tmp", "-e", "OPENBLAS_NUM_THREADS=1",
         "-e", "OMP_NUM_THREADS=1", "-e", "MKL_NUM_THREADS=1",
-        image, "python", "-IB", "-c", Path(__file__).with_name("code_grader.py").read_text(),
+        image, "python", "-IB", "-c", WORKER_SOURCE.read_text(), "docker",
     ]
     # Neither host paths nor a Python pickle cross the boundary. Bound even direct fd writes.
     # Wait for creation before starting the execution clock. Killing a still-pending
     # docker run can otherwise leave a container that starts after cleanup.
     container = subprocess.run(command, capture_output=True, text=True, check=True, timeout=120).stdout.strip()
     try:
-        return _start(container, json.dumps(data).encode(), timeout)
+        return _exchange([*DOCKER, "start", "-ai", container], payload, timeout)
     except BaseException:
         subprocess.run([*DOCKER, "rm", "-f", container], capture_output=True, timeout=30, check=False)
         raise
 
 
-def _start(container, payload, timeout):
-    command = [*DOCKER, "start", "-ai", container]
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+def _exchange(command, payload, timeout, *, env=None):
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=env) as proc:
         output = bytearray()
 
         def exchange():
@@ -61,6 +99,8 @@ def _start(container, payload, timeout):
                 with proc.stdin:
                     proc.stdin.write(payload)
                 output.extend(proc.stdout.read(1_048_577))
+                if len(output) > 1_048_576:
+                    proc.kill()
             except BrokenPipeError:
                 pass
 
@@ -83,29 +123,57 @@ def _start(container, payload, timeout):
             raise RuntimeError("Invalid isolated grader output") from exc
 
 
-@lru_cache(maxsize=2)
 def probe_grader(plus=False):
+    """Select once per configuration. Never downgrade after a failed probe or grade."""
+    backend = os.getenv("LAS_GRADER_BACKEND", "auto")
+    if backend not in {"auto", "docker", "bwrap"}:
+        raise ValueError("LAS_GRADER_BACKEND must be auto, docker or bwrap")
+    return _probe_grader(backend, plus, os.getenv("LAS_OFFLINE") == "1", os.getenv("LAS_EVALPLUS_IMAGE", ""))
+
+
+def grader_metadata(plus):
+    runtime = probe_grader(plus)
+    local = runtime.startswith("bwrap:")
+    return dict(grader_backend="bwrap" if local else "docker", grader_runtime=runtime,
+                grader_image=None if local else runtime)
+
+
+@lru_cache(maxsize=8)
+def _probe_grader(backend, plus, offline, pinned):
+    if backend == "auto":
+        backend = "docker" if pinned or Path("/var/run/docker.sock").exists() else "bwrap"
     try:
         with grader_lease():
-            if plus and os.getenv("LAS_OFFLINE") == "1":
-                image = os.environ.get("LAS_EVALPLUS_IMAGE", "")
-                if not image.startswith("sha256:") or len(image) != 71:
-                    raise RuntimeError("Offline EvalPlus needs LAS_EVALPLUS_IMAGE pinned by image ID")
+            if backend == "bwrap":
+                # This is a runtime fingerprint, not a Docker image ID.
+                command = _bubblewrap_command()
+                fingerprint = hashlib.sha256(json.dumps([command, sys.version, plus]).encode())
+                for binary in (command[0], sys.executable):
+                    fingerprint.update(Path(binary).read_bytes())
+                image = f"bwrap:{fingerprint.hexdigest()}"
             elif plus:
-                ca = os.getenv("REQUESTS_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt")
-                build = subprocess.run([*DOCKER, "build", "--quiet", "--secret", f"id=ca,src={ca}", "-"],
-                                       input=PLUS_BUILD, text=True, capture_output=True, check=True, timeout=600)
-                image = build.stdout.strip().splitlines()[-1]
+                image = pinned
+                if not offline and not pinned:
+                    ca = os.getenv("REQUESTS_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt")
+                    build = subprocess.run([*DOCKER, "build", "--quiet", "--secret", f"id=ca,src={ca}", "-"],
+                                           input=PLUS_BUILD, text=True, capture_output=True, check=True, timeout=600)
+                    image = build.stdout.strip().split("\n")[-1]
+                if not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
+                    raise RuntimeError("EvalPlus needs LAS_EVALPLUS_IMAGE pinned by image ID")
             else:
                 image = BASE
                 if subprocess.run([*DOCKER, "image", "inspect", image], capture_output=True, timeout=10, check=False).returncode:
-                    if os.getenv("LAS_OFFLINE") == "1":
+                    if offline:
                         raise RuntimeError("Missing pinned offline grader image")
                     subprocess.run([*DOCKER, "pull", image], capture_output=True, check=True, timeout=180)
-            if _invoke(image, {"probe": plus}, 120) != {"ready": True}:
+            response = _invoke(image, {"probe": plus}, 120)
+            if not isinstance(response, dict) or response.keys() != {"ready"} or response["ready"] is not True:
                 raise RuntimeError("Grader preflight failed")
             return image
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        if backend == "bwrap":
+            raise RuntimeError("Isolated Bubblewrap grader unavailable. Check user namespaces, "
+                               "runtime mounts and pinned dependencies.") from exc
         raise RuntimeError("Python grading requires a working, isolated Docker runtime and pinned image") from exc
 
 

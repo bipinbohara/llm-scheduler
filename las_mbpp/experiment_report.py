@@ -11,6 +11,8 @@ from statistics import fmean, pstdev, stdev
 
 import pandas as pd
 
+from las_mbpp.usage import reported_usage
+
 
 def distribution(values):
     values = sorted(value for value in values if type(value) in (int, float) and math.isfinite(value))
@@ -36,31 +38,39 @@ def coverage(calls, field, getter):
 
 def call_metrics(calls):
     attempts = []
+    covered_calls = Counter()
+    seen = set()
+    fields_to_count = ("input_tokens", "output_tokens", "total_tokens")
     for call in calls:
         sends = call.get("http_attempts") or [{}]
+        start = len(attempts)
         for index, send in enumerate(sends):
             fields = send.get("attributes", {})
+            work_id = fields.get("work_id") or fields.get("attempt_id")
+            if work_id is not None:
+                if work_id in seen:
+                    raise ValueError("Duplicate physical work in usage report")
+                seen.add(work_id)
             # An SDK reply represents its last request only. Never apply that usage to a failed retry.
             fallback = call.get("provider_usage") if index == len(sends) - 1 else None
-            usage = fields.get("provider_usage", fallback) or {}
-            if all(type(usage.get(k)) is int for k in ("input_tokens", "output_tokens")):
-                total = usage["input_tokens"] + usage["output_tokens"]
-                usage = {**usage, "total_tokens": total} if total == usage.get("total_tokens", total) else {}
-            attempts.append(usage)
-    usage = {}
-    for field in ("input_tokens", "output_tokens", "total_tokens"):
+            raw = fields.get("raw_usage", fields.get("provider_usage", fallback))
+            attempts.append(reported_usage(raw))
+        for field in fields_to_count:
+            covered_calls[field] += all(field in a for a in attempts[start:])
+    usage = {
+        "usage_conflict_attempts": sum(a.get("usage_source") == "conflict" for a in attempts),
+        "complete_triples": sum(all(k in a for k in fields_to_count) for a in attempts),
+    }
+    for field in fields_to_count:
         counts = [attempt.get(field) for attempt in attempts]
         known = [value for value in counts if type(value) is int and value >= 0]
         usage[f"known_{field}"] = sum(known) if known or not attempts else None
         usage[f"known_{field}_covered_attempts"] = len(known)
-        usage[f"known_{field}_covered_calls"] = sum(
-            type(value := (c.get("provider_usage") or {}).get(field)) is int and value >= 0 for c in calls
-        )
+        usage[f"known_{field}_covered_calls"] = covered_calls[field]
         usage[f"missing_{field}_attempts"] = len(attempts) - len(known)
         usage[f"measured_{field}"] = sum(known) if len(attempts) == len(known) else None
-    complete = (usage["measured_input_tokens"], usage["measured_output_tokens"])
     return {
-        **usage, "measured_total_tokens": sum(complete) if None not in complete else None,
+        **usage,
         "provider_retry_seconds": sum(sum(c.get("retry_waits", [])) for c in calls),
         "logical_calls": len(calls), "failed_calls": sum(call.get("ok") is False for call in calls),
         "http_attempts": sum(len(call.get("http_attempts", [])) for call in calls),
@@ -171,6 +181,7 @@ def plus_reports(run_id, settings, items, records, source_sha256, grades, replay
     """Base and augmented pass@1 on the same selected keys and committed programs."""
     profile = settings.get("matched") or {}
     checkpoint = settings.get("checkpoint") or {}
+    runtime = replay if replay is not None else settings
     metadata = dict(
         run_id=run_id, dataset=settings["dataset"], workflow=settings["workflow"],
         model=settings["model"], las_model=settings.get("las_model"),
@@ -180,6 +191,10 @@ def plus_reports(run_id, settings, items, records, source_sha256, grades, replay
         checkpoint={k: checkpoint[k] for k in ("condition", "seed", "sha256", "load_outcome") if k in checkpoint},
         source_sha256=source_sha256, grade_source="replay" if replay is not None else "original",
         original_grader_image=settings.get("grader_image"),
+        original_grader_backend=settings.get("grader_backend"),
+        original_grader_runtime=settings.get("grader_runtime", settings.get("grader_image")),
+        grader_backend=runtime.get("grader_backend"),
+        grader_runtime=runtime.get("grader_runtime", runtime.get("grader_image")),
     )
     regraded = {(r["item"]["split"], r["item"]["task_id"]): r for r in replay["grades"]} if replay else {}
     rows = {"base": [], "augmented": []}

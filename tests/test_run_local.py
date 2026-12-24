@@ -333,6 +333,19 @@ def test_release_through_native_runner(monkeypatch, tmp_path, local_endpoint, re
     original = journal.read_bytes()
     launch(monkeypatch, "configs/mbpp_local_baseline.yaml", *args, "--resume", run.name)
     assert len(local_endpoint) == before and journal.read_bytes() == original
+    if dataset.endswith("-plus"):
+        from las_mbpp.evaluation import grader_metadata
+
+        expected = grader_metadata(True)
+        launch(monkeypatch, "configs/mbpp_local_baseline.yaml", *args, "--resume", run.name, "--grade_only")
+        assert len(local_endpoint) == before and journal.read_bytes() == original
+        for source in ("", "replay."):
+            for suite in ("base", "augmented"):
+                report = json.loads((run / f"experiment.{source}{suite}.json").read_text())
+                assert report["pass_at_1"] == 1
+                assert report["original_grader_image"] == expected["grader_image"]
+                for key in ("grader_backend", "grader_runtime"):
+                    assert report[key] == report["original_" + key] == expected[key]
 
 
 @pytest.mark.parametrize("dataset", ["mbpp-plus", "humaneval-plus"])
@@ -349,7 +362,7 @@ def test_paired_plus_reports(monkeypatch, tmp_path, local_endpoint, replies, loc
     task = task_row(key, "Find the root.", problem["private"], split="test", release_hash="fixture")
     task.update(problem, source_id=key)
     monkeypatch.setattr(submission, "load_tasks", lambda *a, **k: [task])
-    monkeypatch.setattr(submission, "probe_grader", lambda plus: "synthetic-fixture-no-execution")
+    monkeypatch.setattr("las_mbpp.evaluation.probe_grader", lambda plus: "synthetic-fixture-no-execution")
     calls = []
 
     def suites(task, program):

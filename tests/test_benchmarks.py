@@ -23,7 +23,7 @@ def metrics(dataset, grades):
 def test_strict_choice_decimal_and_medical():
     assert choice("I considered A\nFinal choice: (b)", "ABCD") == "B"
     assert choice("Answer:\nB", "ABCD") == "B"
-    for text in ("Answer: C.", "B because", "Answer: A\nAnswer: A", "<answer>B</answer>", "E"):
+    for text in ("Answer: C.", "B because", "Answer: A\nAnswer: B", "<answer>B</answer>", "E"):
         assert choice(text, "ABCD") is None
     assert number("−.50") == number("-0.5")
     assert number("1,200.00") == number("1200")
@@ -38,8 +38,9 @@ def test_strict_choice_decimal_and_medical():
 
 
 @pytest.mark.parametrize("other", [
-    "A", "B", "A.", "A)", "(a).", "**A**", r"\boxed{A}", "Choice: A",
-    "Option A is my answer", "Answer: B", "Final choice: A", "<answer>A</answer>", "A or B",
+    "A", "A.", "A)", "(a).", "**A**", r"\boxed{A}", "Choice: A",
+    "Option A is my answer", "Answer: A", "Final choice: A", "<answer>A</answer>", "A or B",
+    ">A", "C and D", "(A) .", "A:", "(A)?", "A。",
 ])
 def test_single_choice_rejects_competing_declarations(other):
     for text in (other + "\r\nFinal answer: B", "Final answer: B\n" + other):
@@ -50,6 +51,27 @@ def test_single_choice_rejects_competing_declarations(other):
             result = grade(task, text)
             assert result["parsed_prediction"] is None
             assert not result["valid_answer"] and not result["correct"]
+
+
+@pytest.mark.parametrize("other", [
+    "C", "C!", "- C", "Answer C", "I choose option C.", "C is my final answer.",
+    "My final answer is C.", "I choose C.", "My answer is C", "1. C", "Answer: C",
+])
+def test_agreement_depends_on_the_label_not_the_key(other):
+    for dataset in ("mmlu", "medxpertqa-text"):
+        task = dict(dataset=dataset, matched=True, options="ABCD", private=dict(label="B"))
+        for label, expected in (("B", None), ("C", "C")):
+            field = "Final Answer: " + label
+            for text in (field + "\n" + other, other + "\r\n" + field):
+                assert choice(text, "ABCD") == ballot(text, "ABCD") == expected
+                assert scoring.stage_check(task, text, "debate")["passed_all"] is bool(expected)
+                score = grade(task, text)
+                assert score["parsed_prediction"] == expected
+                assert score["valid_answer"] is bool(expected)
+                assert score["correct"] is False
+        assert grade(task, "Final Answer: B\nC is wrong.")["correct"]
+        assert grade(dict(task, private=dict(label="C")), "Final Answer: C\n" + other)["correct"]
+        assert choice("Final Answer: C\n" + other, "AB") is None
 
 
 def test_single_choice_allows_rationale_and_an_item_specific_key():
@@ -188,10 +210,112 @@ def test_plus_preserves_generator_and_refuses_bad_entry():
 
 
 def test_sandbox_unavailable_fails_closed(monkeypatch):
-    evaluation.probe_grader.cache_clear()
+    evaluation._probe_grader.cache_clear()
+    monkeypatch.setenv("LAS_GRADER_BACKEND", "docker")
     monkeypatch.setattr(evaluation, "DOCKER", ["/nonexistent-docker"])
     with pytest.raises(RuntimeError, match="isolated Docker"):
         evaluation.probe_grader()
+    monkeypatch.setenv("LAS_GRADER_BACKEND", "bwrap")
+    monkeypatch.setattr(evaluation.shutil, "which", lambda *a, **kw: None)
+    with pytest.raises(RuntimeError, match="Bubblewrap"):
+        evaluation.probe_grader()
+    monkeypatch.setenv("LAS_GRADER_BACKEND", "host")
+    with pytest.raises(ValueError, match="LAS_GRADER_BACKEND"):
+        evaluation.probe_grader()
+
+
+def test_pinned_image_never_falls_back(monkeypatch):
+    evaluation._probe_grader.cache_clear()
+    monkeypatch.setenv("LAS_GRADER_BACKEND", "auto")
+    monkeypatch.setenv("LAS_OFFLINE", "1")
+    monkeypatch.setattr(evaluation, "_bubblewrap_command", lambda: pytest.fail("unexpected fallback"))
+    calls = []
+
+    def probe(image, data, timeout):
+        calls.append((image, data))
+        return {"ready": 1}
+
+    monkeypatch.setattr(evaluation, "_invoke", probe)
+    monkeypatch.setenv("LAS_EVALPLUS_IMAGE", "sha256:" + "x" * 64)
+    with pytest.raises(RuntimeError, match="isolated Docker"):
+        evaluation.probe_grader(True)
+    assert not calls
+    image = "sha256:" + "a" * 64
+    monkeypatch.setenv("LAS_EVALPLUS_IMAGE", image)
+    with pytest.raises(RuntimeError, match="isolated Docker"):
+        evaluation.probe_grader(True)
+    assert calls == [(image, {"probe": True})]
+
+
+def test_offline_docker_probes_are_bound_to_the_image(monkeypatch):
+    monkeypatch.setenv("LAS_GRADER_BACKEND", "auto")
+    monkeypatch.setenv("LAS_OFFLINE", "1")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("offline build or pull"))
+    calls = []
+
+    def ready(image, data, timeout):
+        calls.append(image)
+        return {"ready": True}
+
+    monkeypatch.setattr(evaluation, "_invoke", ready)
+    images = ["sha256:" + digit * 64 for digit in "bc"]
+    try:
+        for image in images:
+            monkeypatch.setenv("LAS_EVALPLUS_IMAGE", image)
+            assert evaluation.grader_metadata(True) == dict(
+                grader_backend="docker", grader_runtime=image, grader_image=image)
+            assert evaluation.probe_grader(True) == image
+        assert calls == images
+    finally:
+        evaluation._probe_grader.cache_clear()
+
+
+def test_docker_grade_boundary_and_timeout_cleanup(monkeypatch):
+    commands = []
+
+    def docker(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="container-id\n")
+
+    def expire(command, payload, timeout):
+        assert command == [*evaluation.DOCKER, "start", "-ai", "container-id"]
+        assert json.loads(payload) == {"code": "candidate-marker"} and timeout == 2
+        raise TimeoutError
+
+    monkeypatch.setattr(subprocess, "run", docker)
+    monkeypatch.setattr(evaluation, "_exchange", expire)
+    with pytest.raises(TimeoutError):
+        evaluation._invoke(evaluation.BASE, {"code": "candidate-marker"}, 2)
+    create, cleanup = commands
+    assert {"--network=none", "--read-only", "--user=65534:65534", "--cap-drop=ALL",
+            "--security-opt=no-new-privileges", "--pull=never", "--pids-limit=128",
+            "--memory=4g", "--cpus=1", evaluation.BASE} <= set(create)
+    assert "candidate-marker" not in str(create) and create[-1] == "docker"
+    assert cleanup == [*evaluation.DOCKER, "rm", "-f", "container-id"]
+
+
+def test_native_grade_is_disposable(tmp_path, monkeypatch):
+    marker = tmp_path / "host-only"
+    marker.touch()
+    monkeypatch.setenv("LAS_HOST_SENTINEL", "private")
+    checks = [
+        "assert 'LAS_HOST_SENTINEL' not in os.environ",
+        f"assert not os.path.exists({str(marker)!r})",
+        "assert (os.getuid(), os.getgid()) == (65534, 65534)",
+        "assert {name for _, name in socket.if_nameindex()} == {'lo'}",
+        "assert os.statvfs('/').f_flag & os.ST_RDONLY",
+        "assert not os.path.exists('/tmp/las-previous-grade')",
+        "with open('/tmp/las-previous-grade', 'x') as out: out.write('created')",
+    ]
+    if evaluation.grader_metadata(False)["grader_backend"] == "bwrap":
+        checks += [
+            "assert resource.getrlimit(resource.RLIMIT_AS) == (4 * 1024**3,) * 2",
+            "assert resource.getrlimit(resource.RLIMIT_NPROC) == (128, 128)",
+            "assert resource.getrlimit(resource.RLIMIT_CPU) == (180, 180)",
+        ]
+    for _ in range(2):
+        result = evaluation.run_native_evaluation("import os, socket, resource", "", checks, 10)
+        assert result["passed_all"], result["feedback_text"]
 
 
 def test_measurement_coverage_and_spreadsheet():
@@ -251,6 +375,29 @@ def test_polynomial_oracle_and_augmented_failure():
     assert base_only["suites"]["plus"]["status"] == "fail"
 
 
+@pytest.mark.skipif(not os.getenv("BENCHMARK_DATA_ROOT"), reason="requires the pinned EvalPlus release")
+def test_isolated_empty_augmentation():
+    task, = benchmarks.load_tasks("mbpp-plus", "test", limit=None, task_ids=["Mbpp/793"], native_loader=None)
+    problem = task["private"]
+    result = grade(task, problem["prompt"] + problem["canonical_solution"])
+    assert result["correct"]
+    assert result["suites"] == {
+        "base": dict(status="pass", passed=3, total=3),
+        "plus": dict(status="pass", passed=0, total=0),
+    }
+
+
+@pytest.mark.skipif(not os.getenv("BENCHMARK_DATA_ROOT"), reason="requires isolated EvalPlus runtime")
+def test_isolated_candidate_timeout_and_exception():
+    from las_mbpp.controls import cases
+
+    task, *_ = cases("humaneval-plus")
+    for body, status in (("raise ValueError()", "fail"), ("while True: pass", "timeout")):
+        result = scoring.grade_prediction(task, "def find_zero(xs):\n    " + body)
+        assert result["correct"] is False and "evaluation_error" not in result
+        assert [result["suites"][name]["status"] for name in ("base", "plus")] == [status, status]
+
+
 @pytest.mark.skipif(not os.getenv("BENCHMARK_DATA_ROOT"), reason="requires pinned PRM800K sources")
 def test_pinned_math_graders():
     directory = str(benchmarks.release("prm800k")[0])
@@ -293,7 +440,8 @@ def test_worker_extraction_does_not_relax_direct_grades():
     task = dict(dataset="mmlu", options="AB", private={"label": "B"})
     assert stage_check(task, marked, "debate")["code"] == "B"
     assert not grade(task, "<answer>B</answer>")["valid_answer"]
-    assert not grade(task, "Answer: B\nAnswer: B")["valid_answer"]
+    assert grade(task, "Answer: B\nAnswer: B")["correct"]
+    assert not grade(task, "Answer: B\nAnswer: A")["valid_answer"]
     assert worker_answer("draft\n<answer>B\nmore") == "B"
     assert worker_answer("draft\n- 'B'") == "B"
     assert worker_answer("Answer: A\nFinal answer: B") == "B"

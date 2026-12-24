@@ -10,34 +10,20 @@ from pathlib import Path
 from las_mbpp import journals
 from las_mbpp.benchmarks import SELECTED_GRADES, dataset_name
 from las_mbpp.experiment_report import distribution
-from las_mbpp.local_models import conflicting_aliases, unique_object
+from las_mbpp.local_models import unique_object
 from las_mbpp.matched import digest
 from las_mbpp.releases import sha256
 from las_mbpp.run_artifacts import (
     atomic_write, check_grade_binding, grade_binding, run_signature, validate_saved_grade, write_json,
 )
+from las_mbpp.usage import reconcile_usage
 
 TOKENS = ("input_tokens", "raw_output_tokens", "raw_total_tokens")
 
 
 def counters(row, schema="las"):
     raw = {"las": row.get("raw_usage"), "masrouter": row.get("usage"), "evorouter": row}[schema] or {}
-    values = [
-        raw.get("prompt_tokens") if raw.get("prompt_tokens") is not None else raw.get("input_tokens"),
-        raw.get("completion_tokens") if raw.get("completion_tokens") is not None else raw.get("output_tokens"),
-        raw.get("total_tokens"),
-    ]
-    source = "provider" if any(x is not None for x in values) else "missing"
-    if (
-        conflicting_aliases(raw)
-        or any(x is not None and (type(x) is not int or x < 0) for x in values)
-        or None not in values
-        and sum(values[:2]) != values[2]
-    ):
-        values, source = [None] * 3, "conflict"
-    elif None not in values[:2] and values[2] is None:
-        values[2], source = sum(values[:2]), "derived"
-    return dict(zip(TOKENS, values), usage_source=source, usage_complete=None not in values)
+    return reconcile_usage(raw)
 
 
 def measure(values, unit):
@@ -61,6 +47,8 @@ def totals(work):
     result = {k: measure([r.get(k) for r in work], "tokens") for k in TOKENS}
     result["elapsed_s"] = measure([r.get("elapsed_s") for r in work], "seconds")
     result["complete_triples"] = sum(bool(r.get("usage_complete")) for r in work)
+    result["usage_conflicts"] = sum(r.get("usage_source") == "conflict" for r in work)
+    result["total_mismatches"] = sum(r.get("total_tokens_difference") not in (None, 0) for r in work)
     return result
 
 
@@ -589,7 +577,7 @@ def quality(rows):
     )
 
 
-def replay_grades(report, config, terminals, source_hash, signature, release_hash):
+def replay_grades(report, config, terminals, source_hash, signature, release_hash, originals):
     """Check the saved prediction set before allowing replay to supersede original grades."""
     settings = config["settings"]
     dataset = settings["dataset"]
@@ -608,6 +596,10 @@ def replay_grades(report, config, terminals, source_hash, signature, release_has
     if bound:
         expected.update(run_id=config["run_id"], signature=signature, metric=metric)
     check_grade_binding(report, expected)
+    diagnostic = any(entry["requires_fresh_inference"] for entry in report["grades"])
+    if (report.get("diagnostic_only", False) is not diagnostic
+            or diagnostic and report["metrics"]["complete_score"] is not None):
+        raise ValueError("Inconsistent replay eligibility")
     grades = {}
     for entry in report["grades"]:
         item = entry["item"]
@@ -620,6 +612,9 @@ def replay_grades(report, config, terminals, source_hash, signature, release_has
             continue
         if bound:
             check_grade_binding(entry, grade_binding(terminals[key], release_hash, metric, version))
+            prior = originals.get(key)
+            changed = entry["grade"] != prior["score"] if prior else None
+            check_grade_binding(entry, {"grade_changed": changed})
         grades[key] = dict(score=entry["grade"], scorer_version=version,
                            scoring_seconds=entry.get("grading_elapsed_s"),
                            diagnostic=entry["requires_fresh_inference"])
@@ -702,7 +697,7 @@ def reconstruct(path, cell, rates=None, allocations=None, *, preflight_release=N
         report = json.loads(replay.read_text(), object_pairs_hook=unique_object)
         if not config or not source_hash:
             raise ValueError("Stale replay")
-        grades.update(replay_grades(report, config, terminals, source_hash, signature, release_hash))
+        grades.update(replay_grades(report, config, terminals, source_hash, signature, release_hash, grades))
     for index, key in enumerate(ids):
         record = terminals.get(key, {})
         logs = events[key]

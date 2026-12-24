@@ -36,7 +36,9 @@ Each pair uses the same selected tasks. Compare `pass_at_1` and `passed` out of 
 
 Invalid submissions, terminal provider failures and method timeouts score zero. A missing submission, grader fault or replay requiring fresh inference withholds the full score (`null`). Review `unresolved` and the individual statuses. A new `--grade_only` replay writes `experiment.replay.base.json` and `experiment.replay.augmented.json` separately. Original grades and paired files stay intact.
 
-To generate the original pair for one or more **finished** older runs, pass the directories containing `run_config.json`. This reads the sealed task and grade journals under the run lock. It needs no model, checkpoint, Docker runtime or inference request. It refuses a torn, incomplete or inconsistent source.
+Check `grader_backend` and `grader_runtime` in each report. Docker records its immutable image ID. Bubblewrap records a `bwrap:` fingerprint of the launch arguments, worker source, Bubblewrap and Python binaries, interpreter version and grading mode. This fingerprint does not cover every installed library. The `original_grader_*` fields preserve the original run's identity even when replay uses a different backend. Older runs may lack this information.
+
+To generate the original pair for one or more **finished** older runs, pass the directories containing `run_config.json`. This reads the sealed task and grade journals under the run lock. It needs no model, checkpoint, grading runtime or inference request. It refuses a torn, incomplete or inconsistent source.
 
 ```bash
 python -m las_mbpp.cli.plus_reports /path/to/mbpp-plus/run /path/to/humaneval-plus/run
@@ -68,7 +70,8 @@ Use `run_id`, `split`, and `task_id` for the dataset item. `evaluation_index` is
 | `event_sink_seconds` | Seconds observed writing the sample's live events and finished spans, including waiting for the shared sink. |
 | `inclusive_seconds`, `exclusive_seconds` | Function wall seconds, and the same interval minus the union of direct child intervals. Incomplete spans contribute only an observed interval. |
 | `wall_sec`, `completion_tokens_per_call_second` | Logical client-call seconds and its provider-reported completion tokens divided by that duration. The synchronous clients leave TTFT unknown. The Ark adapter delegates output limits and temperature to the provider, so the call parameters for those values are null. |
-| `known_*_tokens`, `known_api_fees` | Sums across calls with reported values. The matching `*_covered_calls` fields give the denominator. A null total means no measured values. Legacy stage and summary token columns may include estimates. |
+| `known_*_tokens`, `measured_*_tokens` | Known subtotals include each trusted physical attempt, including retries. Measured totals require complete coverage for that field. A covered call has that field on every attempt. See `*_covered_attempts`, `*_covered_calls` and `usage_conflict_attempts`. Legacy stage fields may include estimates. |
+| `known_api_fees` | Sum of observed call fees with `known_api_fees_covered_calls` as the coverage count. |
 | `http_attempts`, `http_covered_calls`, `http_retries` | Observed HTTP attempt count, calls with at least one observed attempt, and observed additional attempts beyond the first per call. |
 | `accuracy`, `benchmark_scores` | Correct tasks divided by all committed tasks. EvalPlus base and combined plus pass rates use the same denominator. |
 | `observed_samples_per_second` | Sample timing count divided by the sum of measured sample wall seconds. |
@@ -84,7 +87,7 @@ Per-model and per-role `tasks_correct_when_used` count correct final outcomes am
 | `agents` | A task's allocated debate worker or observed graph node. Includes model, final-node designation, observed executions, calls, failures, token/cost coverage, and call timing distribution. |
 | `calls_N` | A logical model call. Includes request and response, linked node and span fields, backend, endpoint fingerprint, model IDs, finish reason, diagnostics, timings, `usage.*`, `provider_usage.*`, and `parameter.*`. |
 | `events_N`, `rounds_N` | Events from committed attempts, and the debate rounds with their observed message links. |
-| `spans_N`, `http_attempts_N` | Function and HTTP observations with join IDs, timings, status, and flattened `attributes.*`. |
+| `spans_N`, `http_attempts_N` | Function and HTTP observations with join IDs, timings, status and flattened `attributes.*`. Local attempts include `reported_total_tokens`, `computed_total_tokens` and `total_tokens_difference` (reported minus computed) for [reconciliation](matched-local.md#native-records-and-reference-mapping). |
 | `model_metrics`, `role_metrics` | Per-model or agent-role aggregate counts, token and attempt coverage, and call timing. |
 | `function_metrics`, `latency_metrics` | Per-function inclusive and exclusive duration distributions and status counts, and distributions by timing scope. |
 | `run_summary` | Run status, experiment metadata, and summary metrics as field/value rows. |

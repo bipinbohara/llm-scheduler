@@ -19,19 +19,24 @@ from las_mbpp.telemetry import observe
 
 DECIMAL = re.compile(r"[+-]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)")
 SLOT = re.compile(r"Day\s+([1-5])\s+(\d{2}):(\d{2})\s*[-–]\s*(\d{2}):(\d{2})", re.I)
+CHOICE_CONFLICT = "conflicting_choices"
+LABEL = r"(?:\([a-z]\)|[a-z])"
 DESIGNATED_CHOICE = re.compile(
-    r"^[ \t]*(?:final[ \t]+(?:answer|choice)|answer)[ \t]*:\s*([^\n]*)", re.I | re.M
+    rf"^[ \t]*(?:final[ \t]+(?:answer|choice)|answer)[ \t]*:\s*({LABEL})[ \t]*$", re.I | re.M
 )
-# Recognize competing declarations more broadly than accepted answer syntax.
-# In particular, "A." is a conflict, while "A is unlikely." is rationale.
-COMPETING_CHOICE = re.compile(
-    r"^[ \t]*(?:#{1,6}[ \t]+|[-*][ \t]+)?[*_`]*"
-    r"(?:(?:the[ \t]+)?(?:final[ \t]+)?(?:answer|choice|option)[*_`]*[ \t]*(?:[:=：]|is\b)"
-    r"|(?:option[ \t]+)?[a-z][ \t]+is[ \t]+(?:my|the)[ \t]+(?:answer|choice)\b"
-    r"|[a-z][ \t]*(?:/|,|\bor\b)[ \t]*[a-z]\b"
-    r"|<answer>|\\boxed\s*\{[a-z]\}"
-    r"|(?:\([a-z]\)|[a-z])[*_`]*[.)]?[ \t]*$)",
-    re.I | re.M,
+# A secondary declaration may confirm a designated label, but cannot replace it.
+LIST_MARKER = re.compile(r"^(?:>+\s*|(?:#{1,6}|[-*+•]|\d+[.)])\s+)")
+MARKUP = str.maketrans("", "", "*_`")
+DECLARATION = re.compile(
+    r"(?:(?:(?:my|the)\s+)?(?:final\s+)?(?:answer|choice|option)\b\s*(?:[:=：]|is\b)?"
+    r"|I\s+(?:choose|select|pick)\b)?\s*(?:option\s+)?"
+    rf"({LABEL})(?:\s+is\s+(?:(?:my|the)\s+)?(?:final\s+)?(?:answer|choice))?\s*[.!?):。]*", re.I
+)
+WRAPPED_LABEL = re.compile(r"(?:<answer>\s*([a-z])\s*</answer>|\\boxed\s*\{([a-z])\})", re.I)
+AMBIGUOUS_LINE = re.compile(
+    r"(?:(?:my |the )?(?:final )?(?:answer|choice|option)\s*(?:[:=：]|is\b)"
+    r"|(?:I\s+(?:choose|select|pick)|answer)\s+(?:option\s+)?\(?[a-z]\b"
+    r"|[a-z]\s*(?:/|,|\b(?:or|and)\b)\s*[a-z]\b|<answer>|\\boxed\s*\{)", re.I
 )
 
 
@@ -40,37 +45,52 @@ def number(text):
     return Decimal(text.replace(",", "")) if DECIMAL.fullmatch(text) else None
 
 
-def choice(text, options):
-    """Accept one bare label or one designated answer with unambiguous rationale."""
+def choice_result(text, options):
+    """Return the public label and whether distinct selections make the answer terminal."""
     text = "\n".join(text.splitlines())
     field = DESIGNATED_CHOICE.search(text)
+    answer = field[1] if field else text.strip()
+    if not re.fullmatch(LABEL, answer, re.I):
+        return None, False
+    label = answer.strip("()").upper()
     if field:
-        if COMPETING_CHOICE.search(text[:field.start()]) or COMPETING_CHOICE.search(text[field.end():]):
-            return None
-        text = field[1]
-    match = re.fullmatch(r"(?:\(([a-z])\)|([a-z]))", text.strip(), re.I)
-    if match:
-        label = (match[1] or match[2]).upper()
-        return label if label in options else None
+        for line in (text[:field.start()] + text[field.end():]).splitlines():
+            line = LIST_MARKER.sub("", line.strip()).translate(MARKUP)
+            other = DECLARATION.fullmatch(line) or WRAPPED_LABEL.fullmatch(line)
+            if other:
+                if (other[1] or other[2]).strip("()").upper() != label:
+                    return None, True
+            elif AMBIGUOUS_LINE.match(line):
+                return None, True
+    return (label if label in options else None), False
 
 
-def ballot(text, options):
+def choice(text, options):
+    return choice_result(text, options)[0]
+
+
+def ballot_result(text, options):
     wrapped = re.search(r"</?think>", text, re.I)
     if wrapped:
         parts = re.split(r"</think>", text, flags=re.I)
         if len(parts) != 2:
-            return None
+            return None, False
         reasoning = re.sub(r"^\s*<think>", "", parts[0], count=1, flags=re.I)
         text = parts[1]
         if re.search(r"</?think>", reasoning + text, re.I):
-            return None
+            return None, False
     text = text.strip()
     if not wrapped and not text.lower().startswith("<answer>"):
-        return choice(text, options)
+        return choice_result(text, options)
     match = re.fullmatch(r"<answer>\s*([A-Z])\s*</answer>|([A-Z])", text, re.I)
     if match:
         label = (match[1] or match[2]).upper()
-        return label if label in options else None
+        return (label if label in options else None), False
+    return None, False
+
+
+def ballot(text, options):
+    return ballot_result(text, options)[0]
 
 
 def tally(roster, votes, gold=None):
@@ -174,7 +194,10 @@ def public_check(task, text):
     if dataset.startswith("hiddenbench"):
         valid = len(text) == 1 and text in task["options"]
     elif dataset in ("mmlu", "medxpertqa-text"):
-        valid = choice(text, task["options"]) is not None
+        label, conflict = choice_result(text, task["options"])
+        if conflict:
+            return text, CHOICE_CONFLICT
+        valid = label is not None
     elif dataset == "gsm8k":
         valid = number(text) is not None
     elif dataset == "math500":
