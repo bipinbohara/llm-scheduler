@@ -2,6 +2,8 @@
 
 Use `python -m las_mbpp.cli.matrix` for the `las-text-only-v1.2-three-v1` comparison. The legacy MBPP YAML and direct demo CLIs still support their own budgets, test feedback and diagnostic gates. They do not identify a matched run.
 
+`scripts/run_pilot.sh` retains the separate 12-track sampled pilot, its workbook checks and its legacy 4,096-token defaults. The matched CLI uses 14 tracks, requires the frozen selections, sends uncapped chat requests and has no workbook dependency. Both use the native debate assignments and share identical gate snapshots across cells within a run.
+
 ## Setup
 
 Use Python 3.12 and a prepared copy of the pinned releases, including the two PRM800K files. The following commands assume the directory layout used during development. Point the two paths to equivalent read-only copies on another host.

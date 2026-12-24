@@ -2,7 +2,7 @@
 
 ## Scope
 
-The target remote was `https://github.com/bipinbohara/llm-scheduler.git`. Fetch advanced the cached `origin/run-local` from `bf7550e` to `232d1fe5fcde445ed9e838eff37777aa22469523`, equal to the audited SHA. The changes are on `codex/matched-local` from that commit. Only the target repository changed. The read-only requirements files verified against the following SHA-256 values.
+The target remote is `https://github.com/bipinbohara/llm-scheduler.git`. The initial fetch matched the audited SHA `232d1fe5fcde445ed9e838eff37777aa22469523`. Before opening the PR, a second fetch showed that `origin/run-local` had advanced by two commits to `1669068f2bfd9be9548d46f015a5e4496f5090d2`. The implementation on `codex/matched-local` was rebased onto that tip. Only the target repository changed. The read-only requirements files verified against the following SHA-256 values.
 
 | Input | Digest |
 |---|---|
@@ -11,7 +11,11 @@ The target remote was `https://github.com/bipinbohara/llm-scheduler.git`. Fetch 
 | study-selection.json | `da116366b3745371993afa130c8bfd3f75ac33a5e5a1d5cf9ae0922de4d46a19` |
 | Ordered study map | `7ff5795e03177919778a23d5ab7ed5c171b9970e2135b80f42a2de6a82d04b39` |
 
-The effective profile is recorded separately in the plan, campaign and child settings. Its three total transport attempts override the historical contract's four. This review used synthetic outputs and offline graders only. No trained pilot, study, external model request, training, push or publication took place.
+The effective profile is recorded separately in the plan, campaign and child settings. Its three total transport attempts override the historical contract's four. Validation used synthetic outputs and offline graders only. No live pilot, study, external model request or training took place.
+
+### Compatibility with the sampled pilot
+
+PR #4 added a 12-track sampled pilot. The matched path reuses its `distinct_workers` helper, `debate_models` assignments and shared gate snapshots. Matched tasks still bind the exact frozen IDs and reject `--model_assignment` overrides. The seven focused regression checks passed, including the sampled pilot's loopback test of assignments, votes, logs and resume. Its two-sample dry run retained 96 cells and 192 submissions.
 
 ## Verification by control
 
@@ -47,6 +51,12 @@ git remote -v
 git fetch origin run-local
 git rev-parse origin/run-local
 git switch -c codex/matched-local origin/run-local
+# After committing the implementation and fetching the updated base
+git fetch origin run-local
+git rebase origin/run-local
+# Resolved five file conflicts, staged the resolutions and continued the rebase
+git rebase --continue
+git merge-base --is-ancestor origin/run-local HEAD
 export PATH="/tmp/mrtest/bin:$PATH"
 mkdir -p results/devtmp
 export TMPDIR="$PWD/results/devtmp" XDG_CACHE_HOME="$PWD/results/devtmp/cache"
@@ -54,19 +64,20 @@ export LAS_OFFLINE=1 HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 OMP_NUM_THREADS=1 PY
 export R=../feature-requirements/Unified-SOTA/Requirements
 export BENCHMARK_DATA_ROOT="$PWD/../feature-requirements/Unified-SOTA/Audit/cache/las"
 sha256sum "$R"/*.json
+bash scripts/run_pilot.sh --dry-run --samples 2
 python -m pytest -q --tb=short
 out=$(mktemp -d "$PWD/results/devtmp/verified.XXXXXXXX")
 for cohort in pilot study; do
   python -m las_mbpp.cli.matrix plan --requirements "$R" --cohort "$cohort" > "$out/$cohort-plan.json"
   python -m las_mbpp.cli.matrix preflight --requirements "$R" --cohort "$cohort" > "$out/$cohort-check.json"
 done
-git diff --check
+git diff --check origin/run-local...HEAD
 /tmp/slr/env/bin/ruff check --no-cache --select E9,F las_mbpp tests
 ```
 
-The final Python source digest in both reports was `34288b408b8668a54c091ca683140304a512768007e3a8244c7c012c2c1edb1f`. Both plans exited 0 and produced 112 distinct cells. The pilot uses 28 IDs and 224 submissions. The study uses 4,884 per condition and 39,072 overall, with 4,879 per condition in the sensitivity cohort. Both preflights exited 1 for the reported asset and deployment blockers. A separate read-only comparison against `evorouter.masbench.scheduling_tasks` at `4aa99973e411fcd3619ab5f8f7c81260346335af` matched all 1,000 owner texts and all 200 solution sets using the same verified raw calendars. The comparison used only the reference adapter and no model.
+The rebased implementation at `1917e4a` produced the Python source digest `6188713ead3723ea1e6f0b6855d5f45374ac80bb6cbd1cddc816ade9af179fab` in both reports. Both plans exited 0 and produced 112 distinct cells. The pilot uses 28 IDs and 224 submissions. The study uses 4,884 per condition and 39,072 overall, with 4,879 per condition in the sensitivity cohort. Both preflights exited 1 for the reported asset and deployment blockers. A separate read-only comparison against `evorouter.masbench.scheduling_tasks` at `4aa99973e411fcd3619ab5f8f7c81260346335af` matched all 1,000 owner texts and all 200 solution sets using the same verified raw calendars. The comparison used only the reference adapter and no model.
 
-The full offline suite finished with **117 passed, 8 failed and 1 warning** in 86.06 seconds. Five failures reported a missing Docker executable. Three reported that `LAS_EVALPLUS_IMAGE` was unset. All eight stopped at the isolated grading prerequisite. The warning concerns Python 3.12 forking in a multithreaded lock test. The final diff whitespace check and Ruff checks for E9 and F passed. The tests used loopback servers or scripted transports. No candidate was executed on the host to bypass isolation.
+The rebased offline suite finished with **121 passed, 8 failed and 1 warning** in 99.31 seconds. The same eight tests failed before the rebase. Five failures reported a missing Docker executable. Three reported that `LAS_EVALPLUS_IMAGE` was unset. All eight stopped at the isolated grading prerequisite. The warning concerns Python 3.12 forking in a multithreaded lock test. The final diff whitespace check and Ruff checks for E9 and F passed. The tests used loopback servers or scripted transports. No candidate was executed on the host to bypass isolation.
 
 ## Decision and smallest rerun
 
