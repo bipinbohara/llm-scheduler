@@ -1,18 +1,21 @@
 """Offline reconstruction from native journals. Only HTTP result rows carry chat usage."""
 
 import csv
-import hashlib
 import json
 import math
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
 from las_mbpp import journals
+from las_mbpp.benchmarks import SELECTED_GRADES, dataset_name
 from las_mbpp.experiment_report import distribution
 from las_mbpp.local_models import conflicting_aliases, unique_object
 from las_mbpp.matched import digest
 from las_mbpp.releases import sha256
-from las_mbpp.run_artifacts import atomic_write, write_json
+from las_mbpp.run_artifacts import (
+    atomic_write, check_grade_binding, grade_binding, run_signature, validate_saved_grade, write_json,
+)
 
 TOKENS = ("input_tokens", "raw_output_tokens", "raw_total_tokens")
 
@@ -586,18 +589,64 @@ def quality(rows):
     )
 
 
-def reconstruct(path, cell, rates=None, allocations=None):
+def replay_grades(report, config, terminals, source_hash, signature, release_hash):
+    """Check the saved prediction set before allowing replay to supersede original grades."""
+    settings = config["settings"]
+    dataset = settings["dataset"]
+    metric = settings["matched"]["rule"]["primary_metric"]
+    selected = {item["task_id"]: item for item in config["selected_items"]}
+    expected_keys = set(selected if dataset in SELECTED_GRADES else terminals)
+    version = report.get("code_sha256")
+    if not release_hash or not isinstance(version, str) or not re.fullmatch("[a-f0-9]{64}", version):
+        raise ValueError("Missing release or invalid replay scorer version")
+    expected = dict(dataset=dataset, release_hash=release_hash, source_sha256=source_hash,
+                    grader_method=settings.get("math_grader", dataset), selected=len(selected),
+                    submitted=len(terminals), graded=len(expected_keys))
+    # Older reports had only the journal digest and native release. New reports
+    # also bind each score to the exact attempt and the replay's own code version.
+    bound = "release_hash" in settings or "signature" in report
+    if bound:
+        expected.update(run_id=config["run_id"], signature=signature, metric=metric)
+    check_grade_binding(report, expected)
+    grades = {}
+    for entry in report["grades"]:
+        item = entry["item"]
+        key = item["task_id"]
+        if (type(key) not in (str, int) or key not in expected_keys or item != selected[key]
+                or entry["submitted"] is not (key in terminals)):
+            raise ValueError("Foreign or duplicate replay key")
+        expected_keys.remove(key)
+        if not entry["submitted"]:
+            continue
+        if bound:
+            check_grade_binding(entry, grade_binding(terminals[key], release_hash, metric, version))
+        grades[key] = dict(score=entry["grade"], scorer_version=version,
+                           scoring_seconds=entry.get("grading_elapsed_s"),
+                           diagnostic=entry["requires_fresh_inference"])
+    if expected_keys:
+        raise ValueError("Missing replay key")
+    return grades
+
+
+def reconstruct(path, cell, rates=None, allocations=None, *, preflight_release=None):
     """Return one row for every planned key, including blocked and interrupted keys."""
     source = path / "experiment.tasks.jsonl"
     config_file = path / "run_config.json"
     config = json.loads(config_file.read_text()) if config_file.is_file() else {}
-    profile = config.get("settings", {}).get("matched", {})
+    settings = config.get("settings", {})
+    profile = settings.get("matched", {})
+    release_hash = settings.get("release_hash", preflight_release)
+    if config and (settings["dataset"] != dataset_name(cell["track"])
+                   or preflight_release is not None and release_hash != preflight_release):
+        raise ValueError("Dataset or release differs from campaign")
     if config and any(profile.get(k) != v for k, v in cell.items()):
         raise ValueError("Cell configuration differs from campaign")
     if not config and source.exists() and source.stat().st_size:
         raise ValueError("Missing run metadata")
     run = config.get("run_id")
     ids = cell["ids"]
+    if config and digest([i["task_id"] for i in config["selected_items"]]) != digest(ids):
+        raise ValueError("Selection differs from campaign")
     events, terminals, grades = defaultdict(list), {}, {}
     event_file = path / "experiment.events.jsonl"
     if event_file.exists():
@@ -628,6 +677,9 @@ def reconstruct(path, cell, rates=None, allocations=None):
             or key not in ids
             or key not in events
             or record["run_id"] != run
+            or record["split"] != record["item"]["split"]
+            or record["summary"]["dataset"] != settings["dataset"]
+            or type(key) is not type(record["source_id"])
             or record["evaluation_index"] != ids.index(key)
             or type(record["source_id"]) is not type(ids[0])
             or record["source_id"] != key
@@ -638,42 +690,19 @@ def reconstruct(path, cell, rates=None, allocations=None):
             raise ValueError("Duplicate or changed terminal result")
         terminals[key] = record
     source_hash = sha256(source) if source.exists() else None
-    if config:
-        signature = hashlib.sha256(
-            json.dumps([config["settings"], config["selected_items"]], sort_keys=True).encode()
-        ).hexdigest()
+    signature = run_signature(settings, config["selected_items"]) if config else None
     for grade in read_rows(path / "experiment.grades.jsonl"):
         key = grade["task_id"]
-        if (
-            key not in terminals
-            or key in grades
-            or grade["signature"] != signature
-            or grade["source_sha256"] != source_hash
-            or grade["task_attempt_id"] != terminals[key]["task_attempt"]
-            or grade["artifact_hash"] != terminals[key]["artifact_hash"]
-        ):
+        if key not in terminals or key in grades:
             raise ValueError("Stale or duplicate grade")
+        validate_saved_grade(grade, terminals[key], settings, signature, source_hash, release_hash)
         grades[key] = grade
     replay = path / "experiment.replay.json"
     if replay.exists():
-        report = json.loads(replay.read_text())
-        if report["source_sha256"] != source_hash:
+        report = json.loads(replay.read_text(), object_pairs_hook=unique_object)
+        if not config or not source_hash:
             raise ValueError("Stale replay")
-        seen = set()
-        for entry in report["grades"]:
-            if entry["submitted"]:
-                key = entry["item"]["task_id"]
-                if key in seen or key not in terminals or entry["item"] != terminals[key]["item"]:
-                    raise ValueError("Foreign or duplicate replay key")
-                seen.add(key)
-                grades[entry["item"]["task_id"]] = dict(
-                    score=entry["grade"],
-                    scorer_version=report["code_sha256"],
-                    scoring_seconds=entry.get("grading_elapsed_s"),
-                    diagnostic=entry.get("requires_fresh_inference"),
-                )
-        if seen != set(terminals):
-            raise ValueError("Missing submitted replay key")
+        grades.update(replay_grades(report, config, terminals, source_hash, signature, release_hash))
     for index, key in enumerate(ids):
         record = terminals.get(key, {})
         logs = events[key]
@@ -799,7 +828,7 @@ def reconstruct(path, cell, rates=None, allocations=None):
             admitted=bool(config) and not cell.get("blockers"),
             submitted=bool(starts),
             valid=False if failure else outcome.get("valid_answer"),
-            score=0 if failure else score if resolved else None,
+            score=None if grade.get("diagnostic") else 0 if failure else score if resolved else None,
             exact_match=outcome.get("correct", False) if resolved else False if failure else None,
             base_pass=outcome.get("evalplus_base_correct") if not failure else False,
             grade_status="graded" if resolved else "method_failure" if failure else "unresolved",
@@ -809,7 +838,8 @@ def reconstruct(path, cell, rates=None, allocations=None):
             output_attempt=len(attempts),
             artifact_hash=record.get("artifact_hash"),
             parser_version=config.get("settings", {}).get("adapter_sha256"),
-            reference_ref=[cell["rule"]["assets_sha256"], key],
+            reference_ref=[release_hash, key] if release_hash else None,
+            assets_sha256=cell["rule"]["assets_sha256"],
             prediction_ref=[run, selected, "output_attempts"],
             retry_reason=[a["output_format_error"] for a in attempts[:-1]],
             grading_elapsed_s=grade.get("scoring_seconds"),
@@ -839,7 +869,9 @@ def export(root, campaign, rates_path=None):
     tasks, work, actors, gates, originals = [], [], [], [], {}
     for cell in campaign["cells"]:
         directory = root / "las" / cell["track"] / cell["condition"]
-        for row, sends, executions, nonchat in reconstruct(directory, cell, rates, allocations):
+        release = campaign.get("tracks", {}).get(cell["track"], {}).get("release_hash")
+        for row, sends, executions, nonchat in reconstruct(directory, cell, rates, allocations,
+                                                         preflight_release=release):
             if campaign.get("status") in ("finished", "partial") and row["status"] in ("unsubmitted", "interrupted"):
                 raise ValueError("Missing terminal task in completed campaign")
             tasks.append(row)

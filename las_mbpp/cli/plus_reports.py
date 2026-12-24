@@ -25,6 +25,12 @@ def rebuild(directory):
     run.settings, run.items = settings, items
     with run.file("lock").open("r") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if settings.get("matched") and "release_hash" not in settings:
+            # Older matched runs kept the native release only in the run summary.
+            metadata = json.loads(run.file("summary.json").read_text())["metadata"]
+            if metadata["run_id"] != run.run_id or metadata["settings"] != settings:
+                raise ValueError("Foreign release metadata")
+            run.dataset_release_hashes = metadata["dataset_release_hashes"]
         selected = {(item["split"], item["task_id"]): item for item in items}
         source = run.journal_paths["tasks"]
         records, tail = journals.recover(source)

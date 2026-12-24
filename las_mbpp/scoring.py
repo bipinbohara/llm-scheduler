@@ -19,6 +19,20 @@ from las_mbpp.telemetry import observe
 
 DECIMAL = re.compile(r"[+-]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)")
 SLOT = re.compile(r"Day\s+([1-5])\s+(\d{2}):(\d{2})\s*[-–]\s*(\d{2}):(\d{2})", re.I)
+DESIGNATED_CHOICE = re.compile(
+    r"^[ \t]*(?:final[ \t]+(?:answer|choice)|answer)[ \t]*:\s*([^\n]*)", re.I | re.M
+)
+# Recognize competing declarations more broadly than accepted answer syntax.
+# In particular, "A." is a conflict, while "A is unlikely." is rationale.
+COMPETING_CHOICE = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]+|[-*][ \t]+)?[*_`]*"
+    r"(?:(?:the[ \t]+)?(?:final[ \t]+)?(?:answer|choice|option)[*_`]*[ \t]*(?:[:=：]|is\b)"
+    r"|(?:option[ \t]+)?[a-z][ \t]+is[ \t]+(?:my|the)[ \t]+(?:answer|choice)\b"
+    r"|[a-z][ \t]*(?:/|,|\bor\b)[ \t]*[a-z]\b"
+    r"|<answer>|\\boxed\s*\{[a-z]\}"
+    r"|(?:\([a-z]\)|[a-z])[*_`]*[.)]?[ \t]*$)",
+    re.I | re.M,
+)
 
 
 def number(text):
@@ -27,13 +41,13 @@ def number(text):
 
 
 def choice(text, options):
-    fields = list(re.finditer(r"(?im)^[ \t]*(?:final\s+(?:answer|choice)|answer)\s*:", text))
-    if len(fields) > 1:
-        return None
-    if fields:
-        before, text = text[:fields[0].start()], text[fields[0].end():]
-        if re.search(r"(?im)^[ \t]*\(?[a-z]\)?[ \t]*$", before):
+    """Accept one bare label or one designated answer with unambiguous rationale."""
+    text = "\n".join(text.splitlines())
+    field = DESIGNATED_CHOICE.search(text)
+    if field:
+        if COMPETING_CHOICE.search(text[:field.start()]) or COMPETING_CHOICE.search(text[field.end():]):
             return None
+        text = field[1]
     match = re.fullmatch(r"(?:\(([a-z])\)|([a-z]))", text.strip(), re.I)
     if match:
         label = (match[1] or match[2]).upper()

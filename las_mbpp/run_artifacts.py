@@ -332,6 +332,42 @@ def grade_outcome(score):
     return "correct" if score["correct"] else "incorrect"
 
 
+def run_signature(settings, items):
+    return hashlib.sha256(json.dumps([settings, items], sort_keys=True).encode()).hexdigest()
+
+
+def grade_binding(record, release_hash, metric, version):
+    """Bind a matched grade to the native release and the one sealed attempt."""
+    if not release_hash or not version:
+        raise ValueError("Missing grade provenance")
+    return dict(reference_ref=[release_hash, record["source_id"]], metric=metric,
+                task_attempt_id=record["task_attempt"], artifact_hash=record["artifact_hash"],
+                parser_version=version, scorer_version=version)
+
+
+def check_grade_binding(row, expected):
+    # JSON equality must distinguish integer task IDs from booleans and floats.
+    for field, value in expected.items():
+        if field not in row or artifact_digest(row[field]) != artifact_digest(value):
+            raise ValueError(f"Inconsistent grade provenance: {field}")
+
+
+def validate_saved_grade(row, record, settings, signature, source_hash, release_hash):
+    if (type(row["task_id"]) not in (str, int) or row["split"] != record["split"]
+            or row["task_id"] != record["task_id"] or row["source_sha256"] != source_hash
+            or row["signature"] != signature or row.get("artifact_hash") != record.get("artifact_hash")
+            or row.get("task_attempt_id") != record["task_attempt"]):
+        raise ValueError("Stale or foreign grade")
+    if settings.get("matched"):
+        if record["grade"].get("evaluation_status") != "pending":
+            raise ValueError("Unexpected grade for a terminal method failure")
+        expected = grade_binding(record, release_hash, settings["matched"]["rule"]["primary_metric"],
+                                 settings["adapter_sha256"])
+        check_grade_binding(row, expected)
+    if grade_outcome(row["score"]) not in ("correct", "incorrect", "invalid"):
+        raise ValueError("Unresolved grade in completed grade journal")
+
+
 class RunArtifacts:
     def __init__(self, args, secrets=()) -> None:
         self.redact = redactor(secrets)
@@ -468,6 +504,10 @@ class RunArtifacts:
             for t in tasks if "facts" in t
         }
         self.dataset_release_hashes = sorted({task["release_hash"] for task in tasks if task.get("release_hash")})
+        if settings.get("matched"):
+            if len(self.dataset_release_hashes) != 1 or any(not t.get("release_hash") for t in tasks):
+                raise ValueError("Matched tasks require one native release")
+            settings["release_hash"] = self.dataset_release_hashes[0]
         self.items = [identity(task) for task in tasks]
         self.indices = {(item["split"], item["task_id"]): index for index, item in enumerate(self.items)}
         journal = self.journal_paths["tasks"]
@@ -531,7 +571,7 @@ class RunArtifacts:
         self.refresh_snapshot()
 
     def signature(self):
-        return hashlib.sha256(json.dumps([self.settings, self.items], sort_keys=True).encode()).hexdigest()
+        return run_signature(self.settings, self.items)
 
     def save_router(self, write_weights, load_weights, *, snapshots=None):
         from las_mbpp.checkpoints import checkpoint_identity
@@ -837,6 +877,11 @@ class RunArtifacts:
                 if bool(reason) != bool(attempt["output_format_error"]):
                     return True
         for call in record["calls"]:
+            if call.get("failure_category") == "malformed_response" and call["http_attempts"]:
+                last = call["http_attempts"][-1]["attributes"]
+                if (last.get("remaining", 0) > 0 and not last.get("late") and not last.get("prompt_clipped")
+                        and not last.get("truncated") and last.get("finish_reason") != "content_filter"):
+                    return True
             if call["stage_name"].startswith("vote_") and call["ok"]:
                 for group in record["output_attempts"][-1]["votes"].values():
                     for vote in group:
@@ -890,11 +935,13 @@ class RunArtifacts:
             selected_grades = self.dataset in SELECTED_GRADES and method != "math-verify"
             prior_grades = {}
             if saved["settings"].get("matched"):
-                for entry in journals.recover(self.file("grades.jsonl"))[0]:
-                    k = entry["split"], entry["task_id"]
-                    if entry["source_sha256"] != digest or k in prior_grades or k not in self.records:
-                        raise ValueError("Stale or duplicate source grade")
-                    prior_grades[k] = entry["score"]
+                self.settings, self.items = saved["settings"], saved["selected_items"]
+                release_hash = tasks[0]["release_hash"]
+                if self.settings.get("release_hash", release_hash) != release_hash:
+                    raise ValueError("Replay release differs from the original run")
+                self.dataset_release_hashes = [release_hash]
+                pending = {k for k, row in self.records.items() if row["grade"].get("evaluation_status") == "pending"}
+                prior_grades = {k: v["score"] for k, v in self.saved_grades(pending, digest).items()}
             for task in cohort:
                 started = time.perf_counter()
                 key = (task["split"], task["task_id"])
@@ -930,6 +977,14 @@ class RunArtifacts:
                       "metrics": metrics, "grades": [
                           {k: row[k] for k in ("item", "submitted", "method_status", "grade", "grade_changed", "requires_fresh_inference", "grading_elapsed_s")} for row in results
                       ]}
+            if saved["settings"].get("matched"):
+                metric = self.settings["matched"]["rule"]["primary_metric"]
+                report.update(run_id=self.run_id, signature=self.signature(), metric=metric)
+                for entry in report["grades"]:
+                    if entry["submitted"]:
+                        item = entry["item"]
+                        record = self.records[item["split"], item["task_id"]]
+                        entry.update(grade_binding(record, release_hash, metric, report["code_sha256"]))
             if any(r["requires_fresh_inference"] for r in results):
                 report["diagnostic_only"] = True
                 report["metrics"]["complete_score"] = None
@@ -958,15 +1013,14 @@ class RunArtifacts:
             raise ValueError("Incomplete grade journal. Resume before exporting.")
         grades = {}
         signature = self.signature()
+        release_hash = self.settings.get("release_hash")
+        if not release_hash and len(self.dataset_release_hashes) == 1:
+            release_hash = self.dataset_release_hashes[0]
         for row in previous:
             key = (row["split"], row["task_id"])
-            if (key not in pending or key in grades or type(key[1]) not in (int, str)
-                    or row["source_sha256"] != digest or row["signature"] != signature
-                    or row.get("artifact_hash") != self.records[key].get("artifact_hash")
-                    or row.get("task_attempt_id") != self.records[key]["task_attempt"]):
+            if key not in pending or key in grades:
                 raise ValueError("Stale, duplicate or foreign grade")
-            if grade_outcome(row["score"]) not in ("correct", "incorrect", "invalid"):
-                raise ValueError("Unresolved grade in completed grade journal")
+            validate_saved_grade(row, self.records[key], self.settings, signature, digest, release_hash)
             grades[key] = row
         return grades
 
@@ -995,14 +1049,14 @@ class RunArtifacts:
                 score = grade_prediction(task, record["summary"]["final_code"], sealed["votes"])
                 row = dict(split=key[0], task_id=key[1], source_sha256=digest, signature=self.signature(),
                            score=self.redact(score), scoring_seconds=time.perf_counter() - started)
-                row.update(artifact_hash=artifact_digest(sealed), task_attempt_id=record["task_attempt"],
-                           scorer_version=self.provenance["code_sha256"])
                 if task.get("matched"):
-                    row.update(parser_version=self.settings["adapter_sha256"],
-                               metric=self.settings["matched"]["rule"]["primary_metric"],
-                               extracted_answer=score.get("parsed_prediction", sealed["prediction"]),
-                               reference_ref=[task["release_hash"], task["source_id"]],
+                    metric = self.settings["matched"]["rule"]["primary_metric"]
+                    row.update(grade_binding(record, task["release_hash"], metric, self.provenance["code_sha256"]))
+                    row.update(extracted_answer=score.get("parsed_prediction", sealed["prediction"]),
                                complete=score.get("valid_answer"))
+                else:
+                    row.update(artifact_hash=artifact_digest(sealed), task_attempt_id=record["task_attempt"],
+                               scorer_version=self.provenance["code_sha256"])
                 if score["correct"] is not None:
                     journals.append(path, row)
                     grades[key] = row

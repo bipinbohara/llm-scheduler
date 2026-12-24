@@ -37,6 +37,27 @@ def test_strict_choice_decimal_and_medical():
     assert metrics(task["dataset"], [a, b])["by_question_type"]["Reasoning"]["accuracy"] == 0.5
 
 
+@pytest.mark.parametrize("other", [
+    "A", "B", "A.", "A)", "(a).", "**A**", r"\boxed{A}", "Choice: A",
+    "Option A is my answer", "Answer: B", "Final choice: A", "<answer>A</answer>", "A or B",
+])
+def test_single_choice_rejects_competing_declarations(other):
+    for text in (other + "\r\nFinal answer: B", "Final answer: B\n" + other):
+        assert ballot(text, "ABCD") is None
+        for dataset in ("mmlu", "medxpertqa-text"):
+            task = dict(dataset=dataset, options="ABCD", private=dict(label="B"))
+            assert public_check(task, text)[1]
+            result = grade(task, text)
+            assert result["parsed_prediction"] is None
+            assert not result["valid_answer"] and not result["correct"]
+
+
+def test_single_choice_allows_rationale_and_an_item_specific_key():
+    for text in ("A is unlikely.\nFinal answer: (J)", "Final choice:\nJ\nA is unlikely."):
+        assert choice(text, "ABCDEFGHIJ") == ballot(text, "ABCDEFGHIJ") == "J"
+        assert choice(text, "ABCD") is None
+
+
 def test_selection_and_balanced_sampling(monkeypatch):
     tasks = [dict(task_id=i, private={"subject": i % 57}) for i in range(57 * 30)]
     selected = benchmarks.balanced_mmlu(tasks)

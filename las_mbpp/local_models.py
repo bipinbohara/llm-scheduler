@@ -355,15 +355,15 @@ class LocalChatClient:
         previous = call.get("prior_work", [])
         if any(p.get("delivery_unknown") or not p["retryable"] for p in previous):
             raise UncertainDelivery("Unresolved or non-retryable prior work")
-        if len(previous) == self.attempts and previous[-1].get("reconciled"):
-            # The final allowed send was reconciled after interruption. Return
-            # the terminal failure to the graph without issuing a fourth send.
+        if len(previous) == self.attempts:
+            # The final result or receipt was durable before the call finished.
+            # Return its failure to the graph without issuing a fourth send.
             failure = previous[-1]["error_class"]
             return dict(ok=False, error=f"Exhausted {failure}", failure_category=failure, output_text="",
                         usage=dict(input_tokens=0, output_tokens=0, total_tokens=0), provider_usage=None,
                         attempts=len(previous), retry_waits=[], latency_sec=0,
                         finish_reason=None, reported_model=None, served_model=None, parameters=options)
-        if len(previous) >= self.attempts:
+        if len(previous) > self.attempts:
             raise BindingError("Transport attempts exhausted")
         expected_body = previous[-1]["wire_sha256"] if previous else None
 
@@ -412,12 +412,24 @@ class LocalChatClient:
                              for k in ("prompt_clipped", "prompt_truncated", "input_truncated")
                              if type(source.get(k)) is bool]
                     clipped = any(flags) if flags else None
-                    choice = payload["choices"][0]
+                    choices = payload["choices"]
+                    if not isinstance(choices, list) or len(choices) != 1:
+                        raise ValueError("Expected one completion")
+                    choice = choices[0]
                     finish = choice.get("finish_reason")
                     if finish is not None and not isinstance(finish, str):
                         finish = None
                         raise ValueError("Invalid finish reason")
-                    text, channel = reply_text(choice["message"], uncapped or self.baseline or ballot is not None)
+                    message = choice["message"]
+                    if not isinstance(message, dict):
+                        raise ValueError("Invalid completion message")
+                    content = message.get("content")
+                    if content is None:
+                        if not any(message.get(k) for k in ("reasoning", "reasoning_content", "refusal", "tool_calls")):
+                            raise ValueError("Missing completion content")
+                    elif not isinstance(content, (str, list)):
+                        raise ValueError("Invalid completion content")
+                    text, channel = reply_text(message, uncapped or self.baseline or ballot is not None)
                     category = None
                     if uncapped and time.perf_counter() - sent > self.timeout:
                         category = "timeout"
@@ -463,8 +475,18 @@ class LocalChatClient:
                     if delivery_unknown and context and context[0].run.settings.get("matched"):
                         raise UncertainDelivery(f"Unresolved dispatch for {call['call_id']}, reconcile before resume") from exc
                 except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+                    # Only a fully received success envelope can be retried here.
+                    # Public answer repairs belong to the submitting role.
+                    if response is None or not response.is_success:
+                        raise
                     category = "malformed_response"
-                    break
+                    retryable = True
+                    if uncapped and time.perf_counter() - sent > self.timeout:
+                        category, retryable = "timeout", False
+                    elif uncapped and clipped:
+                        category, retryable = "prompt_clipped", False
+                    elif finish in ("content_filter", "length", "max_tokens", "max_output_tokens"):
+                        retryable = False
                 finally:
                     echo = payload.get("model") if isinstance(payload, dict) else None
                     raw = raw_usage if isinstance(raw_usage, dict) else {}
