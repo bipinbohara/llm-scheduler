@@ -363,6 +363,8 @@ def validate_saved_grade(row, record, settings, signature, source_hash, release_
             raise ValueError("Unexpected grade for a terminal method failure")
         expected = grade_binding(record, release_hash, settings["matched"]["rule"]["primary_metric"],
                                  settings["adapter_sha256"])
+        expected.update(complete=row["score"].get("valid_answer"),
+                        extracted_answer=row["score"].get("parsed_prediction", record["summary"]["final_code"]))
         check_grade_binding(row, expected)
     if grade_outcome(row["score"]) not in ("correct", "incorrect", "invalid"):
         raise ValueError("Unresolved grade in completed grade journal")
@@ -864,7 +866,7 @@ class RunArtifacts:
     @staticmethod
     def retry_changed(task, record):
         """Compare all public decisions to the current parser, with no reference feedback."""
-        from las_mbpp.scoring import ballot, public_check, stage_check
+        from las_mbpp.scoring import CHOICE_CONFLICT, ballot_result, public_check, stage_check
         if not task.get("matched"):
             return False
         for attempt in record["output_attempts"]:
@@ -874,7 +876,8 @@ class RunArtifacts:
                 extracted, reason = public_check(task, raw)
                 if extracted != attempt["prediction"]:
                     return True
-                if bool(reason) != bool(attempt["output_format_error"]):
+                old_reason = attempt["output_format_error"]
+                if bool(reason) != bool(old_reason) or (reason == CHOICE_CONFLICT) != (old_reason == CHOICE_CONFLICT):
                     return True
         for call in record["calls"]:
             if call.get("failure_category") == "malformed_response" and call["http_attempts"]:
@@ -887,7 +890,8 @@ class RunArtifacts:
                     for vote in group:
                         for item in vote["attempts"]:
                             if item["call_id"] == call["call_id"] and call["finish_reason"] != "length":
-                                if item["label"] != ballot(call["response"], task["options"]):
+                                label, conflict = ballot_result(call["response"], task["options"])
+                                if item["label"] != label or item.get("conflicting_choices", False) != conflict:
                                     return True
         for stage in record["stages"]:
             if stage.get("gate_decision") and stage["stage_name"] != "consensus":

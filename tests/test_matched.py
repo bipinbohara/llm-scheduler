@@ -183,21 +183,21 @@ def test_frozen_cells(tmp_path):
     assert matrix.create_campaign(tmp_path) != matrix.create_campaign(tmp_path)
 
 
-def pipeline(gate):
+def pipeline(gate, gate_config=None):
     return dict(
         run_id="test",
         las_llm_api="local",
         las_model=SCHEDULER,
         gate_scorer=gate,
         history_tracker=las.AgentHistoryTracker(),
-        gate_config=las.GateConfig(1, 0, 0, 0, 0.803),
+        gate_config=gate_config or las.GateConfig(1, 0, 0, 0, 0.803),
         eval_timeout_sec=1,
         tests_preview_limit=5,
         include_test_examples_in_previous_prompts=False,
     )
 
 
-def invoke(task, gate, condition):
+def invoke(task, gate, condition, gate_config=None):
     task = dict(task, debate_models=placement(dict.fromkeys(task.get("agents", "ABC"), WORKER), condition))
     client = TracedClient(LocalChatClient(max_tokens=None, temperature=0.7), "workflow")
     router = TracedClient(LocalChatClient(max_tokens=None, temperature=0), "router")
@@ -221,7 +221,8 @@ def invoke(task, gate, condition):
     token = CURRENT.set(trace)
     try:
         result = submission.run_submission(
-            las.run_pipeline_for_task, task=task, client=client, model=WORKER, las_client=router, **pipeline(gate)
+            las.run_pipeline_for_task, task=task, client=client, model=WORKER, las_client=router,
+            **pipeline(gate, gate_config)
         )
     finally:
         CURRENT.reset(token)
@@ -538,18 +539,40 @@ def test_malformed_envelope_budget_and_usage(tmp_path, wire, monkeypatch, bad, i
 
 
 @pytest.mark.parametrize("dataset", ["mmlu", "medxpertqa-text"])
-def test_conflicting_choices_repair_without_reference_feedback(wire, dataset):
+def test_conflicting_choices_stop_without_reference_feedback(wire, dataset):
     task, _ = sample(dataset)
     task["options"] = "ABCD"
     wire.action = "early_exit"
-    wire.responses = ["A.\nFinal answer: B", "ignored", "Choice: A\nFinal answer: B", "C"]
+    for answer in ("A.\nFinal answer: B", "Choice: A\nFinal answer: B",
+                   "Final answer: B\nI choose option C.", "Final answer: C\nC is my final answer."):
+        wire.sent.clear()
+        wire.answer = answer
+        result, _ = invoke(task, Gate(1), "original")
+        assert [s for s, _, _ in wire.sent] == ["debate_initial", "router_decision"]
+        assert not any("label-canary" in str(request) for _, _, request in wire.sent)
+        attempt, = result[3]["output_attempts"]
+        assert not attempt["retry_scheduled"] and result[2] == answer
+        assert scoring.grade(dict(task, private=dict(label="B")), answer)["correct"] is False
+
+
+def test_conflict_stops_repair_and_ballot_retries(wire):
+    task, _ = sample("mmlu")
+    task["options"] = "ABCD"
+    wire.action = "early_exit"
+    wire.responses = ["?", "ignored", "Final answer: B\nC!", "B"]
     result, _ = invoke(task, Gate(1), "original")
-    assert [s for s, _, _ in wire.sent] == ["debate_initial", "router_decision", "format_repair", "format_repair"]
-    assert not any("label-canary" in str(request) for _, _, request in wire.sent)
-    assert [a["retry_scheduled"] for a in result[3]["output_attempts"]] == [True, True, False]
-    assert result[2] == "C"
-    task["private"] = dict(label="B")
-    assert scoring.grade(task, result[2])["correct"] is False
+    assert [a["retry_scheduled"] for a in result[3]["output_attempts"]] == [True, False]
+    assert wire.responses == ["B"]
+
+    task, _ = sample("hiddenbench-hidden")
+    task.update(options="ABCD", vote_mode="strict")
+    wire.responses.clear()
+    wire.answer = "Final answer: B\nC!"
+    result, _ = invoke(task, Gate(1), "original")
+    votes = result[3]["output_attempts"][-1]["votes"]
+    assert votes["pre"]
+    for group in votes.values():
+        assert all(len(v["attempts"]) == 1 and v["label"] is None for v in group)
 
 
 def test_interrupted_after_seal(tmp_path, wire, monkeypatch):
@@ -569,6 +592,34 @@ def test_interrupted_after_seal(tmp_path, wire, monkeypatch):
     journals.append(path, analysis.read_rows(path)[0])
     with pytest.raises(ValueError, match="duplicate"):
         analysis.export(root, report)
+
+
+@pytest.mark.skipif(not os.getenv("LAS_TEST_TRAINED_GATE"), reason="external trained gate and tokenizer")
+def test_trained_gate_routes(wire, monkeypatch):
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    path = Path(os.environ["LAS_TEST_TRAINED_GATE"])
+    identity = checkpoints.verified_gate(path)
+    scorer = las.DistilBertPassrateScorer(
+        model_name=las.DEFAULT_GATE_MODEL_NAME, checkpoint_path=path, max_length=512
+    )
+    assert scorer.checkpoint == dict(identity, load_outcome="strict_load_succeeded")
+    assert scorer.score(TAIL)[1] == 512
+    task, _ = sample("mbpp-plus")
+    task.update(function_name="add", description="Return the sum of a and b.")
+    config = las.GateConfig(0.85, 0.07, 0.06, 0.02, 0.803)
+    for body, action, passed, exit_early in (
+        ("pass", "early_exit", False, False),
+        ("return a + b", "early_exit", True, True),
+        ("return a + b", "refinement", True, False),
+    ):
+        wire.sent.clear()
+        wire.answer, wire.action = "def add(a, b):\n    " + body, action
+        result, trace = invoke(task, scorer, "original", config)
+        first = next(e for e in trace.events if e["event"] == "gate_result")
+        assert (first["score"] >= config.threshold) == passed
+        assert (wire.sent[1][0] == "router_decision") == passed
+        assert (result[0][1]["stage_name"] == "final_output_unit") == exit_early
+        assert (len(wire.sent) == 2) == exit_early
 
 
 def test_gate_strict_plumbing_and_window(tmp_path):
@@ -674,6 +725,56 @@ def test_partial_cost_and_quality():
     summary = analysis.quality(rows)
     assert summary["score"] == summary["completion"] == 0.5 and summary["conditional_accuracy"] == 1
     assert analysis.quality(rows + [dict(base, score=None)])["score"] is None
+
+
+def test_conflicting_retry_usage_rebuilt_from_raw_attempts(tmp_path, wire, monkeypatch):
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    wire.statuses = [503, 200]
+
+    def alter(request, reply):
+        if len(wire.sent) == 1:
+            reply["usage"] = dict(prompt_tokens=100, total_tokens=80)
+        elif len(wire.sent) == 3:
+            reply["usage"]["total_tokens"] = 131
+
+    wire.edit_reply = alter
+    matrix.execute(report, root, tmp_path / "fixture")
+    path = matrix.cell_path(root, report["cells"][0])
+    record, = analysis.read_rows(path / "experiment.tasks.jsonl")
+    summary = record["summary"]
+    assert summary["usage_conflict_attempts"] == 2
+    assert summary["known_total_tokens"] == 130 and summary["total_tokens"] is None
+    assert summary["known_total_tokens_covered_attempts"] == 1
+    assert summary["known_total_tokens_covered_calls"] == 0
+    sends = [a["attributes"] for call in record["calls"] for a in call["http_attempts"]]
+    assert [a["total_tokens_difference"] for a in sends] == [None, None, 1]
+    out = root / "analysis"
+    analysis.export(root, report)
+    work = analysis.read_rows(out / "requests.jsonl")
+    rates = dict(unit="credits", version="test-only", classifier_per_second=0, models={
+        w["served_model"]: dict(deployment_id=w["deployment_id"], per_input_token=1, per_raw_output_token=1)
+        for w in work
+    })
+    tariff = tmp_path / "tariff.json"
+    tariff.write_text(json.dumps(rates))
+    for _ in range(2):
+        analysis.export(root, report, tariff)
+        work = analysis.read_rows(out / "requests.jsonl")
+        assert len({w["work_id"] for w in work}) == len(work) == 5
+        assert work[0]["status"] == "error" and work[0]["reported_total_tokens"] == 80
+        assert work[2]["computed_total_tokens"] == 130 and work[2]["total_tokens_difference"] == 1
+        for w in (work[0], work[2]):
+            assert w["input_tokens"] == 100 and w["raw_total_tokens"] is None
+            assert w["cost"] is None and "conflicting usage" in w["cost_issues"]
+        summary = json.loads((out / "summary.json").read_text())
+        assert summary["cost"]["total"] is None
+        assert summary["chat"]["usage_conflicts"] == 2 and summary["chat"]["total_mismatches"] == 1
+        assert summary["chat"]["raw_total_tokens"]["known"] == 390
+        for counts in [summary["chat"], *analysis.read_rows(out / "rollups.jsonl")]:
+            if counts["usage_conflicts"]:
+                total = counts["raw_total_tokens"]
+                assert total["total"] is None and total["missing"] == counts["usage_conflicts"]
+    assert len(wire.sent) == 5
 
 
 def test_exclusive_batch_charge(tmp_path, wire, monkeypatch):
@@ -990,6 +1091,43 @@ def test_all_public_roles_transport_recovery(wire):
     assert sum(e["ordinal"] == 2 for e in attempts) == len(seen)
 
 
+@pytest.mark.parametrize("dataset", ["mmlu", "medxpertqa-text"])
+def test_sealed_conflict_and_replay(tmp_path, wire, monkeypatch, dataset):
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    cell = report["cells"][0]
+    report.update(cells=[cell], planned=1, tracks={dataset: dict(release_hash="fixture")})
+    cell["track"] = dataset
+    cell["rule"]["primary_metric"] = "generated_choice_accuracy" if dataset == "mmlu" else "answer_key_accuracy"
+    task = task_row("fixture", "public", dict(label="B", subject="fixture"), split="test",
+                    dataset=dataset, options="ABCD", matched=True, observation_sha256=digest("public"),
+                    release_hash="fixture", debate_models=placement(dict.fromkeys("ABC", WORKER), "original"),
+                    source_id="fixture")
+    monkeypatch.setattr(las, "select_tasks", lambda *args: [[task]])
+    wire.answer = "Final Answer: B\nI choose option C."
+    matrix.execute(report, root, tmp_path / "fixture")
+    path = matrix.cell_path(root, cell)
+    originals = {p: p.read_bytes() for p in (path / "experiment.tasks.jsonl", path / "experiment.grades.jsonl")}
+    for _ in range(2):
+        matrix.execute(report, root, tmp_path / "fixture", replay=True)
+        analysis.export(root, report)
+        row, = analysis.read_rows(root / "analysis/tasks.jsonl")
+        assert row["output_attempt"] == 1 and row["valid"] is False and row["score"] == 0
+        assert not row["retry_policy_changed"]
+    # An earlier parser might have rejected the same text but allowed another attempt.
+    with monkeypatch.context() as m:
+        m.setattr(scoring, "public_check", lambda task, text: (text, "invalid_format"))
+        matrix.execute(report, root, tmp_path / "fixture", replay=True)
+        replay = json.loads((path / "experiment.replay.json").read_text())
+        assert replay["diagnostic_only"] and replay["metrics"]["complete_score"] is None
+        assert replay["grades"][0]["requires_fresh_inference"]
+        replay["grades"][0]["requires_fresh_inference"] = False
+        (path / "experiment.replay.json").write_text(json.dumps(replay))
+        with pytest.raises(ValueError, match="eligibility"):
+            analysis.export(root, report)
+    assert all(p.read_bytes() == value for p, value in originals.items())
+    assert len(wire.sent) == 2
+
+
 def test_sealed_replay_marks_parser_drift(tmp_path, wire, monkeypatch):
     root, report = fixture_campaign(tmp_path, wire, monkeypatch)
     wire.answer = "north"
@@ -1023,6 +1161,7 @@ def test_grade_and_replay_provenance(tmp_path, wire, monkeypatch):
     matrix.execute(report, root, tmp_path / "fixture", replay=True)
     replay = json.loads(replay_file.read_text())
     for field, value in {
+        "complete": not grade["complete"], "extracted_answer": "changed",
         "split": "train", "reference_ref": ["fixture", "nonexistent"],
         "metric": "foreign_metric", "scorer_version": "a" * 64, "parser_version": "b" * 64,
         "artifact_hash": "other", "task_attempt_id": "other",
@@ -1033,6 +1172,11 @@ def test_grade_and_replay_provenance(tmp_path, wire, monkeypatch):
         with pytest.raises(ValueError, match="grade"):
             matrix.execute(report, root, tmp_path / "fixture", replay=True)
     grade_file.write_bytes(journals.json_line(grade))
+    original, = replay["grades"]
+    changed = dict(original, grade=dict(original["grade"], correct=not original["grade"]["correct"]))
+    replay_file.write_text(json.dumps(dict(replay, grades=[changed])))
+    with pytest.raises(ValueError, match="grade_changed"):
+        analysis.export(root, report)
     for field in ("dataset", "release_hash", "grader_method", "metric", "signature", "run_id",
                   "code_sha256", "selected", "submitted", "graded"):
         replay_file.write_text(json.dumps(dict(replay, **{field: "a" * 64})))

@@ -11,6 +11,8 @@ from functools import wraps
 from threading import RLock, get_ident
 from uuid import uuid4
 
+from las_mbpp.usage import reconcile_usage
+
 CURRENT = ContextVar("experiment_task", default=None)
 PARENT = ContextVar("experiment_span", default=None)
 CALL = ContextVar("experiment_call", default=None)
@@ -235,6 +237,8 @@ def observe_http_result(started, usage, **details):
     body = details.pop("response_body", None)
     fields.update(send_seconds=time.perf_counter() - started, ended_at=now(), provider_usage=usage or None,
                   **details)
+    if "raw_usage" in fields:
+        fields.update(reconcile_usage(fields["raw_usage"]))
     # Keep body and measurement in one fsynced record. Never charge the wrapper too.
     trace.event("http_result", **fields, protected_response=body)
 

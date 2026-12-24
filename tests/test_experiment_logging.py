@@ -199,3 +199,42 @@ def test_matched_physical_coverage():
     assert counters({"raw_usage": dict(prompt_tokens=100, input_tokens=99, completion_tokens=30)})["usage_source"] == "conflict"
     assert intervals([(0, 4), (2, 6)]) == dict(cumulative_s=8, occupied_s=6, overlap_s=2)
     assert intervals([(0, 4), (2, 6)], (1, 7))["exclusive_s"] == 1
+
+
+@pytest.mark.parametrize("raw, expected, delta", [
+    (dict(prompt_tokens=100, completion_tokens=30), (100, 30, 130), None),
+    (dict(prompt_tokens=100, completion_tokens=30, total_tokens=131), (100, 30, None), 1),
+    (dict(prompt_tokens=100, completion_tokens=30, total_tokens=129), (100, 30, None), -1),
+    (dict(prompt_tokens=100, total_tokens=80), (100, None, None), None),
+    (dict(completion_tokens=30, total_tokens=20), (None, 30, None), None),
+    (dict(prompt_tokens=100, input_tokens=98, completion_tokens=30, total_tokens=117), (None, 30, None), None),
+    (dict(prompt_tokens=None, input_tokens=100, completion_tokens=30, total_tokens=130,
+          cached_tokens=50, reasoning_tokens=10), (100, 30, 130), 0),
+    (dict(input_tokens=0, output_tokens=0, total_tokens=0), (0, 0, 0), 0),
+    (dict(input_tokens=100, total_tokens=120), (100, None, 120), None),
+    (dict(output_tokens=False, input_tokens=100, total_tokens=100), (100, None, None), None),
+    (dict(input_tokens=100, output_tokens=30, total_tokens=-1), (100, 30, None), None),
+    ({}, (None, None, None), None),
+])
+def test_usage_reconciliation(raw, expected, delta):
+    from las_mbpp.analysis import counters, totals
+    from las_mbpp.local_models import reported_usage
+    from las_mbpp.experiment_report import call_metrics
+
+    parsed = reported_usage(raw)
+    assert tuple(parsed.get(k) for k in ("input_tokens", "output_tokens", "total_tokens")) == expected
+    row = counters({"raw_usage": raw})
+    assert (row["input_tokens"], row["raw_output_tokens"], row["raw_total_tokens"]) == expected
+    assert row["usage_complete"] == (None not in expected)
+    assert row["total_tokens_difference"] == delta
+    assert row["reported_total_tokens"] == raw.get("total_tokens")
+    assert row["computed_total_tokens"] == (sum(expected[:2]) if None not in expected[:2] else None)
+    assert (row["usage_source"] == "conflict") == bool(raw and expected[2] is None)
+    for call in (dict(provider_usage=parsed), dict(provider_usage=raw),
+                 dict(http_attempts=[{"attributes": dict(raw_usage=raw, provider_usage=parsed)}])):
+        result = call_metrics([call])
+        assert result["known_total_tokens"] == result["measured_total_tokens"] == expected[2]
+        assert result["known_total_tokens_covered_calls"] == int(expected[2] is not None)
+        assert result["known_total_tokens_covered_attempts"] == int(expected[2] is not None)
+    summary = totals([row, counters({})])["raw_total_tokens"]
+    assert summary["total"] is None and summary["known"] == expected[2]

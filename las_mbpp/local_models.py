@@ -16,6 +16,7 @@ from secrets import token_hex
 from urllib.parse import urlsplit
 
 from las_mbpp.telemetry import CALL, HTTP_HOOKS, event, now, observe_http_result
+from las_mbpp.usage import reported_usage
 
 
 class BindingError(ValueError):
@@ -228,33 +229,6 @@ def reply_text(message, final_only=False):
         if content and str(content).strip():
             return str(content).strip(), "fallback"
     return "", None
-
-
-def conflicting_aliases(counts):
-    for first, second in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")):
-        a, b = counts.get(first), counts.get(second)
-        if a is not None and b is not None and (type(a) is not type(b) or a != b):
-            return True
-    return False
-
-
-def reported_usage(counts):
-    usage = {}
-    if isinstance(counts, dict):
-        if conflicting_aliases(counts):
-            return {}
-        for field, alias in (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens"),
-                             ("total_tokens", "total_tokens")):
-            value = counts.get(alias)
-            if value is None:
-                value = counts.get(field)
-            if type(value) is int and value >= 0:
-                usage[field] = value
-    if "input_tokens" in usage and "output_tokens" in usage:
-        actual = usage["input_tokens"] + usage["output_tokens"]
-        if usage.setdefault("total_tokens", actual) != actual:
-            return {}  # Conflicting native counters remain quarantined on http_result.raw_usage.
-    return usage
 
 
 def inspect_wire(request, expected, uncapped):

@@ -22,6 +22,14 @@ umask 077
 
 Provide the full gate payload separately if the checkout has only the pointer. Set `GATE` to that file. Its required length is 267,862,925 bytes and SHA-256 is `048d96c3f550deae2f3b1ce2a65fa9129de361ac16ab8877eb8ac6fef6c4024d`. Cache the tokenizer and two-label base model for `distilbert-base-uncased` before offline use. Preflight checks the digest, strict load, forward pass and native threshold decision. It uses a local fixture if the gate requests a scheduler decision. Training overlap and transfer to each non-code track remain unknown.
 
+The [upstream Git LFS file](https://github.com/YoshuaDavy/LLM-as-Scheduler/blob/2cb8183c4f0688758859384e8cda0f652f17b010/artifacts/gate/best_model_state.pt) has the same pinned object ID. If the fork lacks the object, use the upstream file download during asset preparation. Store the payload outside version control and keep the pointer intact. The tested base and tokenizer revision was `12040accade4e8a0f71eabdb258fecc2e7e948be`. Set `HF_HOME` to the prepared cache if it is outside the default location.
+
+Run the following offline control with `GATE` pointing to the payload. It verifies the pin before loading weights, exercises both sides of the native threshold and traces early exit and continued debate. The classifier is real. Local fixtures supply the worker replies and scheduler actions. No code is executed by the grader in this control.
+
+```bash
+LAS_TEST_TRAINED_GATE="$GATE" python -m pytest -q tests/test_matched.py::test_trained_gate_routes
+```
+
 Use the native Docker daemon on `/var/run/docker.sock`. On an authorized setup host with the required images and packages available, prepare the isolated grader once. The native build can download dependencies. Omit this setup step when the pinned image is already prepared and set `LAS_EVALPLUS_IMAGE` to its immutable local image ID. Offline checks never build or pull.
 
 ```bash
@@ -95,7 +103,7 @@ For new runs, `run_config.json.settings.release_hash` identifies the native rele
 * One task runs at a time. Final debate retains native parallelism. Client read timeout and answer acceptance cutoff are 300 seconds per send with no extra grace. The response is consumed before acceptance, so a streaming or delayed body can finish later and still contribute usage. This is not a hard wall-clock cancellation. MASRouter uses 120-second reads except 300 for Scheduling. EvoRouter uses a 300-second deadline and 30-second drain. No cross-client latency or reliability ranking follows.
 * A fully received successful HTTP response with invalid JSON, an empty choices array or a malformed message uses the same transport operation and identical request. Every send retains its own usage and consumes one of three attempts, including across restarts. A lost reply still needs reconciliation. A wrong model or clipped prompt stops recovery.
 * A valid envelope containing an empty public answer or invalid syntax uses the submitting role's public-format repair path. The two additional format attempts have distinct call IDs. An exhausted transport never triggers a format retry. Native LAS testing and correction remain algorithm steps. Unknown server work, conflicting counters and absent prices prevent completeness claims.
-* MMLU and MedXpertQA accept one bare or designated choice from the item's labels. An isolated `A.` or `Choice: A` alongside `Final answer: B` is ambiguous. A sentence such as `A is unlikely.` can accompany one designation. Ordinary ballots use the same check. The answer key stays private and a valid wrong answer gets no repair.
+* MMLU and MedXpertQA accept one legal label. A declaration repeating that label confirms the choice. For example, `Final answer: C` followed by `I choose option C.` is valid and still graded against the private key. With a designated B, the same second line is a terminal conflict. Seal it with zero credit and move on without a format repair. Ordinary ballots use the same rule per voter. Rationale such as `C is wrong.` can accompany a designated B. Other malformed syntax retains the bounded repair path. Replay flags changes to repair eligibility, even if both grades are zero.
 * The matched wire schema allows model, text messages, temperature and the Qwen thinking flag. Unknown generation extensions are rejected before dispatch. A reported clipped prompt is an input failure. A length finish is an output truncation. A normal stop with empty public content goes through the submitting role's syntax check.
 
 ## Native records and reference mapping
@@ -138,7 +146,17 @@ A redacted example follows. Each line represents the same send in a different sc
 {"work_id":"w1","input_tokens":100,"raw_output_tokens":30,"raw_total_tokens":130}
 ```
 
-With an additional unmetered send the known total is 130, coverage is 1/2 and complete total is null. Reasoning already included in output stays there. A provider total without both components is preserved with incomplete triple coverage. No classifier tokens are included.
+With an additional unmetered send the known total is 130, coverage is 1/2 and complete total is null. Reasoning already included in output stays there. A reported total with a missing component is usable only if it is at least the known component. Triple coverage stays incomplete. No classifier tokens are included.
+
+Each new HTTP result and each rebuilt `analysis/requests.jsonl` row records three diagnostics.
+
+| Field | Meaning |
+|---|---|
+| `reported_total_tokens` | Provider's integer total, preserved even if inconsistent |
+| `computed_total_tokens` | Sum of independently valid input and raw output measurements |
+| `total_tokens_difference` | Reported minus computed, or null when either side is unavailable |
+
+For 100 input, 30 output and 131 reported, the diagnostics are 131, 130 and +1. Keep both components, set `usage_source` to `conflict` and withhold the canonical `raw_total_tokens` and token-based cost. A missing report permits an exact derived sum. Conflicting aliases invalidate the affected component and total. The diagnostics never add to usage. Rollups count conflicts and numeric mismatches separately. Call coverage requires every attempt for that field, including failed sends. Rebuild from raw HTTP records to apply these rules to older campaigns.
 
 ## Offline valuation
 

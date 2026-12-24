@@ -1,11 +1,22 @@
 # LAS matched profile evidence
 
+## Trained gate, answer agreement and token coverage after PR #8
+
+| Control | Regression cases | Acceptance evidence |
+|---|---|---|
+| C05 | `test_trained_gate_routes` | With the [verified external checkpoint](matched-local.md#setup) and cached tokenizer, use the actual classifier to enter and skip scheduling. Supply scripted scheduler actions and verify early exit and continued debate separately. |
+| C11 | `test_agreement_depends_on_the_label_not_the_key`, `test_conflicting_choices_stop_without_reference_feedback`, `test_conflict_stops_repair_and_ballot_retries` | Distinct declarations terminate a submission or ballot without another attempt. Agreeing declarations preserve a single legal label. A wrong label stays wrong. |
+| C11, C18 | `test_sealed_conflict_and_replay`, `test_grade_and_replay_provenance` | Regrade twice without sends or changes to the original records. Detect conflicting extraction, completion, grade-change and diagnostic flags. |
+| C16 | `test_usage_reconciliation`, `test_conflicting_retry_usage_rebuilt_from_raw_attempts` | Preserve independent token measurements and signed differences. Exclude impossible totals from coverage, rollups and token-based valuation across retries and rebuilds. |
+
+The trained-gate control does not verify the training corpus, deployment or isolated code execution. The earlier sections record the controls available at each revision.
+
 ## Recovery, choice parsing and grade identity after PR #7
 
 | Requirement | Regression cases | Acceptance evidence |
 |---|---|---|
 | C08 | `test_broken_success_body_retries_same_request`, `test_malformed_envelope_budget_and_usage`, `test_bad_envelope_does_not_override_permanent_failure` | Keep a single operation and request across malformed replies. Charge every attempt, resume with the remaining budget and issue no fourth send after the third durable failure. Preserve permanent errors and the receipt requirement for uncertain delivery. |
-| C11 | `test_single_choice_rejects_competing_declarations`, `test_single_choice_allows_rationale_and_an_item_specific_key`, `test_conflicting_choices_repair_without_reference_feedback` | Public checks, ballot parsing and private scoring reject conflicting labels. Two public repairs can produce a valid wrong answer. Only the final submission is scored. |
+| C11 | `test_single_choice_rejects_competing_declarations`, `test_single_choice_allows_rationale_and_an_item_specific_key` | Public checks, ballot parsing and private scoring reject conflicting labels. The current terminal conflict policy supersedes the earlier repair behavior. |
 | C18 | `test_grade_and_replay_provenance` | Export and replay reject foreign original grade metadata. Export also checks replay counts, dataset, release, grader, version, metric, run, item and sealed attempt. The contract asset digest and native release digest remain distinct. |
 
 These checks use scripted local responses. They do not require the trained gate or execute generated programs.

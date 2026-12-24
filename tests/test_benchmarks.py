@@ -23,7 +23,7 @@ def metrics(dataset, grades):
 def test_strict_choice_decimal_and_medical():
     assert choice("I considered A\nFinal choice: (b)", "ABCD") == "B"
     assert choice("Answer:\nB", "ABCD") == "B"
-    for text in ("Answer: C.", "B because", "Answer: A\nAnswer: A", "<answer>B</answer>", "E"):
+    for text in ("Answer: C.", "B because", "Answer: A\nAnswer: B", "<answer>B</answer>", "E"):
         assert choice(text, "ABCD") is None
     assert number("−.50") == number("-0.5")
     assert number("1,200.00") == number("1200")
@@ -38,8 +38,9 @@ def test_strict_choice_decimal_and_medical():
 
 
 @pytest.mark.parametrize("other", [
-    "A", "B", "A.", "A)", "(a).", "**A**", r"\boxed{A}", "Choice: A",
-    "Option A is my answer", "Answer: B", "Final choice: A", "<answer>A</answer>", "A or B",
+    "A", "A.", "A)", "(a).", "**A**", r"\boxed{A}", "Choice: A",
+    "Option A is my answer", "Answer: A", "Final choice: A", "<answer>A</answer>", "A or B",
+    ">A", "C and D", "(A) .", "A:", "(A)?", "A。",
 ])
 def test_single_choice_rejects_competing_declarations(other):
     for text in (other + "\r\nFinal answer: B", "Final answer: B\n" + other):
@@ -50,6 +51,27 @@ def test_single_choice_rejects_competing_declarations(other):
             result = grade(task, text)
             assert result["parsed_prediction"] is None
             assert not result["valid_answer"] and not result["correct"]
+
+
+@pytest.mark.parametrize("other", [
+    "C", "C!", "- C", "Answer C", "I choose option C.", "C is my final answer.",
+    "My final answer is C.", "I choose C.", "My answer is C", "1. C", "Answer: C",
+])
+def test_agreement_depends_on_the_label_not_the_key(other):
+    for dataset in ("mmlu", "medxpertqa-text"):
+        task = dict(dataset=dataset, matched=True, options="ABCD", private=dict(label="B"))
+        for label, expected in (("B", None), ("C", "C")):
+            field = "Final Answer: " + label
+            for text in (field + "\n" + other, other + "\r\n" + field):
+                assert choice(text, "ABCD") == ballot(text, "ABCD") == expected
+                assert scoring.stage_check(task, text, "debate")["passed_all"] is bool(expected)
+                score = grade(task, text)
+                assert score["parsed_prediction"] == expected
+                assert score["valid_answer"] is bool(expected)
+                assert score["correct"] is False
+        assert grade(task, "Final Answer: B\nC is wrong.")["correct"]
+        assert grade(dict(task, private=dict(label="C")), "Final Answer: C\n" + other)["correct"]
+        assert choice("Final Answer: C\n" + other, "AB") is None
 
 
 def test_single_choice_allows_rationale_and_an_item_specific_key():
@@ -293,7 +315,8 @@ def test_worker_extraction_does_not_relax_direct_grades():
     task = dict(dataset="mmlu", options="AB", private={"label": "B"})
     assert stage_check(task, marked, "debate")["code"] == "B"
     assert not grade(task, "<answer>B</answer>")["valid_answer"]
-    assert not grade(task, "Answer: B\nAnswer: B")["valid_answer"]
+    assert grade(task, "Answer: B\nAnswer: B")["correct"]
+    assert not grade(task, "Answer: B\nAnswer: A")["valid_answer"]
     assert worker_answer("draft\n<answer>B\nmore") == "B"
     assert worker_answer("draft\n- 'B'") == "B"
     assert worker_answer("Answer: A\nFinal answer: B") == "B"
