@@ -8,7 +8,7 @@ import sys
 import pytest
 
 from las_mbpp import benchmarks, evaluation, planning, scoring
-from las_mbpp.experiment_report import benchmark_metrics, call_metrics, distribution, excel_cell
+from las_mbpp.experiment_report import benchmark_metrics, call_metrics, distribution, excel_cell, plus_reports
 from las_mbpp.math_grader import expression
 from las_mbpp.prompts import evidence
 from las_mbpp.releases import stage_database
@@ -183,6 +183,38 @@ def test_measurement_coverage_and_spreadsheet():
     assert result["measured_total_tokens"] == 8 and result["known_input_tokens_covered_attempts"] == 2
     assert distribution([False, 2])["mean"] == 2
     assert excel_cell("=1") == "'=1" and len(excel_cell("x" * 40000)) == 32767
+
+
+def test_paired_plus_denominators():
+    items = [dict(split="test", task_id=k) for k in range(4)]
+    settings = dict(dataset="mbpp-plus", workflow="las_distilbert", model="worker",
+                    matched=dict(seed=1234, condition="original", method_variant="fixture"))
+    good = dict(valid_answer=True, correct=True, evalplus_base_correct=True, evalplus_plus_correct=True,
+                suites=dict(base=dict(status="pass"), plus=dict(status="pass")))
+    invalid = dict(valid_answer=False, correct=False, evalplus_base_correct=False, evalplus_plus_correct=False,
+                   suites=dict(base=dict(status="invalid"), plus=dict(status="invalid")))
+    records = {("test", k): dict(grade=g) for k, g in enumerate((
+        good, invalid, dict(execution_error="timeout"), dict(execution_error="provider_error")
+    ))}
+
+    def reports(replay=None):
+        return plus_reports("run", settings, items, records, "digest", {}, replay).values()
+
+    for report in reports():
+        assert report["pass_at_1"] == 0.25 and report["unresolved"] == 0
+        assert report["condition"] == "original" and report["seed"] == 1234
+    replay = dict(code_sha256="fixture", grades=[
+        dict(item=items[0], grade=good, requires_fresh_inference=True),
+        dict(item=items[1], grade=dict(correct=None, evaluation_error="grader_timeout")),
+        dict(item=items[2], grade=dict(execution_error="timeout")),
+    ])
+    records.pop(("test", 3))
+    for report in reports(replay):
+        assert report["pass_at_1"] is None and report["unresolved"] == 3
+        assert [r["passed"] for r in report["tasks"]] == [None, None, False, None]
+    good["evalplus_plus_correct"] = False
+    with pytest.raises(ValueError, match="Inconsistent EvalPlus"):
+        reports()
 
 
 @pytest.mark.skipif(not os.getenv("BENCHMARK_DATA_ROOT"), reason="requires isolated EvalPlus runtime")

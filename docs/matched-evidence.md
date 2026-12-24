@@ -1,5 +1,15 @@
 # LAS matched profile evidence
 
+## Scoring and reconciliation after PR #6
+
+These offline tests exercise synthetic inputs. The checkpoint and grading fixtures establish the reporting behavior only. Actual trained decisions, isolated code scores and the researcher's local tariff still need validation.
+
+| Control | Regression case | Expected evidence |
+|---|---|---|
+| C11 | `test_paired_plus_reports`, `test_matched_plus_reports_by_condition`, `test_paired_plus_denominators` | The same sealed program passes the base suite and fails the additional suite. Both files agree on the submission hash. Rebuilding requires no inference or grading. Unresolved estimates remain null. |
+| C17 | `test_exclusive_batch_charge`, `test_partial_cost_and_quality` | The 20-credit shared charge and two 1-credit workers total 22. Removing one worker's output rate leaves 21 known, identifies the exact rate and withholds the total. Removing the classifier rate leaves the paid sends visible. |
+| C18 | `test_reject_inconsistent_gate_and_scheduler`, `test_skipped_gate_has_no_scheduler`, `test_reused_scheduler_does_not_duplicate_send` | Reject missing, duplicate or changed gates and invalid scheduler references. Preserve legitimate skips and count an earlier attempt's completed scheduler call once. |
+
 ## Recovery and preflight changes after PR #5
 
 The earlier table below records the original implementation. The following cases supersede its coverage for five controls. Run `python -m pytest -q tests/test_matched.py` with the frozen files and data root from the [runbook](matched-local.md). The new cases use synthetic responses and disposable journals.

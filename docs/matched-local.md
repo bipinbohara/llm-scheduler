@@ -96,6 +96,10 @@ Keep the whole campaign protected, including logs, snapshots, raw bodies, prompt
 
 Aggregation rejects missing or inconsistent physical attempts, even when another send survives for the same logical call. It also rejects missing terminal tasks in a finished campaign. If aggregation fails, treat any previous exports as stale. Rebuild from intact journals.
 
+For the committed attempt, aggregation checks gate and routing events against the saved stages and scheduler calls. Each passing gate must link to its own LAS node and completed call or a documented reuse. A skipped gate has no scheduler call. Earlier interrupted attempts retain their classifier measurements, even when the scheduler never returned. Reusing a completed call adds no new send.
+
+For each MBPP+ and HumanEval+ cell, see the [paired pass@1 reports](results.md#comparing-mbpp-and-humaneval-scores) in the cell directory. The augmented score remains primary.
+
 `failure_rate` counts terminal execution failures and timeouts per submitted task. `invalid_output_rate` counts invalid sealed answers separately. `retries` counts extra sends. `retry_recovery_rate` divides recovered operations by distinct retried operations, with separate transport and public-format counts. A format repair can succeed even if the answer is wrong. A transport retry within a repair belongs to a separate transport operation. Empty denominators yield null.
 
 | Grain | Native evidence and join | Offline view |
@@ -131,6 +135,8 @@ With an additional unmetered send the known total is 130, coverage is 1/2 and co
 ## Offline valuation
 
 For a user-supplied linear tariff, pass `--rates /absolute/path/rates.json` to aggregate. Supply `version`, `unit`, `classifier_per_second` and a `models` map keyed by exact served ID with `deployment_id`, `per_input_token` and `per_raw_output_token` per model. The report binds the file contents by digest. Missing measurements or prices leave the affected cost unknown. Each work record includes the unit and any missing-cost reason.
+
+Use `analysis/summary.json` to find `cost_issues` for the campaign or a cell. Each reason counts affected physical operations. One operation can have several reasons, so use `cost.missing` for the number of unpriced operations at campaign level. Inspect `requests.jsonl` and `classifier.jsonl` for the affected work IDs and exact inputs, such as `missing per_raw_output_token` or `missing classifier_per_second`. The known subtotal stays visible when the complete total is withheld.
 
 An optional `shared_charges` array in the same file assigns exclusive batch charges. Each entry has a unique `charge_id`, a single `deployment_id`, a nonnegative `amount` and a `shares` object mapping recorded chat work IDs to fractions totaling one. These charges replace individual token fees for the listed sends. Unknown work, deployment mismatches, duplicate charges and overlapping assignments fail aggregation. Chat rollups and classifier work remain separate. Task and campaign costs include both. Other valuation formulas and GPU attribution need separate evidence.
 

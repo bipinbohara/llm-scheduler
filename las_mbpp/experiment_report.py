@@ -167,6 +167,66 @@ def summarize(records, planned):
     return summary
 
 
+def plus_reports(run_id, settings, items, records, source_sha256, grades, replay=None):
+    """Base and augmented pass@1 on the same selected keys and committed programs."""
+    profile = settings.get("matched") or {}
+    checkpoint = settings.get("checkpoint") or {}
+    metadata = dict(
+        run_id=run_id, dataset=settings["dataset"], workflow=settings["workflow"],
+        model=settings["model"], las_model=settings.get("las_model"),
+        method_variant=profile.get("method_variant"), condition=profile.get("condition", settings.get("model_assignment")),
+        seed=profile.get("seed"), operating_point=profile.get("operating_point"),
+        revision=profile.get("rule", {}).get("revision"), parser_version=settings.get("adapter_sha256"),
+        checkpoint={k: checkpoint[k] for k in ("condition", "seed", "sha256", "load_outcome") if k in checkpoint},
+        source_sha256=source_sha256, grade_source="replay" if replay is not None else "original",
+        original_grader_image=settings.get("grader_image"),
+    )
+    regraded = {(r["item"]["split"], r["item"]["task_id"]): r for r in replay["grades"]} if replay else {}
+    rows = {"base": [], "augmented": []}
+    for item in items:
+        key = item["split"], item["task_id"]
+        record = records.get(key, {})
+        grade = grades.get(key, {})
+        entry = regraded[key] if replay and record else {}
+        score = entry.get("grade", grade.get("score", record.get("grade", {})))
+        common = dict(item=item, task_attempt=record.get("task_attempt"), artifact_hash=record.get("artifact_hash"),
+                      scorer_version=replay["code_sha256"] if replay else grade.get("scorer_version"),
+                      valid_answer=score.get("valid_answer"))
+        base = augmented = None
+        if not record:
+            status = "missing"
+        elif entry.get("requires_fresh_inference"):
+            status = "requires_fresh_inference"
+        elif score.get("execution_error"):
+            status = score["execution_error"]
+            base = augmented = False
+        elif score.get("correct") is None:
+            status = score.get("evaluation_error") or "pending"
+        else:
+            status = "graded" if score["valid_answer"] else "invalid"
+            suites = score["suites"]
+            base = suites["base"]["status"] == "pass"
+            augmented = base and suites["plus"]["status"] == "pass"
+            if (score["evalplus_base_correct"] is not base or score["evalplus_plus_correct"] is not augmented
+                    or score["correct"] is not augmented):
+                raise ValueError("Inconsistent EvalPlus components")
+        suites = score.get("suites", {})
+        common.update(status=status, base=suites.get("base"))
+        rows["base"].append(dict(common, passed=base))
+        rows["augmented"].append(dict(common, additional=suites.get("plus"), passed=augmented))
+
+    reports = {}
+    for name, tasks in rows.items():
+        passed = sum(row["passed"] is True for row in tasks)
+        unresolved = sum(row["passed"] is None for row in tasks)
+        reports[name] = dict(
+            **metadata, metric="plus_pass_at_1" if name == "augmented" else "base_pass_at_1", primary=name == "augmented",
+            selected=len(items), committed=len(records), passed=passed, unresolved=unresolved,
+            pass_at_1=passed / len(items) if items and not unresolved else None, tasks=tasks,
+        )
+    return reports
+
+
 def benchmark_metrics(records, planned):
     dataset = records[0]["summary"]["dataset"]
     grades = [r["grade"] for r in records]
