@@ -23,6 +23,27 @@ python -m las_mbpp.cli.run_from_config configs/mbpp_local_baseline.yaml \
 | `experiment.lock` | Kernel-backed single-writer guard. The file remains on disk after the lock is released. |
 | `run_config.json`, per-task JSON/CSV, `summary.csv`, `summary.xlsx` | Existing interfaces. Task sidecars and the summary CSV refresh each commit. The optional legacy workbook follows the full-snapshot cadence. |
 
+## Comparing MBPP+ and HumanEval+ scores
+
+Use `--dataset mbpp-plus` or `--dataset humaneval-plus`. For each baseline or LAS run, including each matched condition, grading produces two JSON files alongside the existing summaries and journals. A custom `--result_file` changes their common stem.
+
+| Default file | What counts as a pass |
+| --- | --- |
+| `experiment.base.json` | The committed program passes the EvalPlus base tests. |
+| `experiment.augmented.json` | The same program passes both the base and additional tests. This is the primary study score. |
+
+Each pair uses the same selected tasks. Compare `pass_at_1` and `passed` out of `selected`. Join rows by `item.split` and `item.task_id`. Verify that `source_sha256` and each `artifact_hash` agree within the pair. The augmented report includes both suite results. A base pass followed by a failure on additional tests contributes 1 to the base numerator and 0 to the augmented numerator. The exporter never picks a different attempt or submits the program again. The legacy `mbpp` and `humaneval` runners keep their own graders and selections.
+
+Invalid submissions, terminal provider failures and method timeouts score zero. A missing submission, grader fault or replay requiring fresh inference withholds the full score (`null`). Review `unresolved` and the individual statuses. A new `--grade_only` replay writes `experiment.replay.base.json` and `experiment.replay.augmented.json` separately. Original grades and paired files stay intact.
+
+To generate the original pair for one or more **finished** older runs, pass the directories containing `run_config.json`. This reads the sealed task and grade journals under the run lock. It needs no model, checkpoint, Docker runtime or inference request. It refuses a torn, incomplete or inconsistent source.
+
+```bash
+python -m las_mbpp.cli.plus_reports /path/to/mbpp-plus/run /path/to/humaneval-plus/run
+```
+
+When comparing runs, match the release, selection, condition and seed. Inspect `workflow`, `method_variant` and `checkpoint`. The fixed baseline has no gate. Native LAS with `--untrained_gate` is a diagnostic run. For a trained run, preserve the checkpoint digest and strict load outcome along with the training provenance. A successful load alone cannot establish the training history. Changing the gate requires a separate inference run. Both variants use the same paired file format.
+
 ## Resume and trace recovery
 
 Append `--resume RUN_ID` to the original command, including the same `--result_file` if one was used. The ID is printed when a run starts and recorded in `run_config.json`. Resume checks the ordered task fingerprints and effective settings, verifies LAS weights, restores Python RNG from the last durable task, and rebuilds progress from committed rows. Older runs are imported from their task JSON sidecars on their first resume. Unfinished tasks receive new attempt IDs. Their original events remain available in the live journals. Resume saves malformed final journal bytes to a `.tail-<id>.bak` file before removing them. Corruption inside a journal is an error.

@@ -24,6 +24,7 @@ import fcntl
 import pandas as pd
 
 from las_mbpp import journals
+from las_mbpp.benchmarks import PLUS_NAMES
 from las_mbpp.matched import digest as artifact_digest
 from las_mbpp.experiment_report import (
     benchmark_metrics, call_metrics, chrome_trace, excel_cell, summarize, uncommitted_work, workbook,
@@ -853,7 +854,7 @@ class RunArtifacts:
 
     def replay(self, tasks, compare_profile=None):
         """Reconstruct a selected cohort without loading a model or modifying its inference journal."""
-        from las_mbpp.benchmarks import PLUS_NAMES, SELECTED_GRADES
+        from las_mbpp.benchmarks import SELECTED_GRADES
         from las_mbpp.releases import sha256
         from las_mbpp.scoring import grade_prediction
 
@@ -945,9 +946,29 @@ class RunArtifacts:
                     if not prior_path.exists():
                         atomic_write(prior_path, lambda path: path.write_bytes(prior))
             write_json(output, report)
+            if self.dataset in PLUS_NAMES:
+                self.write_plus_reports(saved["settings"], saved["selected_items"], digest, replay=report)
             if any(row["grade"].get("evaluation_error") for row in results):
                 raise RuntimeError(f"Unresolved evaluation error. Review the saved grades at {output}")
             print(f"Replayed {len(records)} submissions for {len(tasks)} selected tasks at {output}")
+
+    def saved_grades(self, pending, digest, *, repair=False):
+        previous, tail = journals.recover(self.file("grades.jsonl"), repair=repair)
+        if tail and not repair:
+            raise ValueError("Incomplete grade journal. Resume before exporting.")
+        grades = {}
+        signature = self.signature()
+        for row in previous:
+            key = (row["split"], row["task_id"])
+            if (key not in pending or key in grades or type(key[1]) not in (int, str)
+                    or row["source_sha256"] != digest or row["signature"] != signature
+                    or row.get("artifact_hash") != self.records[key].get("artifact_hash")
+                    or row.get("task_attempt_id") != self.records[key]["task_attempt"]):
+                raise ValueError("Stale, duplicate or foreign grade")
+            if grade_outcome(row["score"]) not in ("correct", "incorrect", "invalid"):
+                raise ValueError("Unresolved grade in completed grade journal")
+            grades[key] = row
+        return grades
 
     def grade_pending(self, tasks):
         """Resume deferred grades against the immutable, complete inference journal."""
@@ -956,24 +977,14 @@ class RunArtifacts:
 
         pending = {(task["split"], task["task_id"]): task for task in tasks
                    if self.records[task["split"], task["task_id"]]["grade"].get("evaluation_status") == "pending"}
-        if not pending:
+        if not pending and self.dataset not in PLUS_NAMES:
             if self.file("grades.jsonl").exists() and self.file("grades.jsonl").stat().st_size:
                 raise ValueError("Stale grades without corresponding predictions")
             return
         source = self.journal_paths["tasks"]
         digest = sha256(source)
         path = self.file("grades.jsonl")
-        previous, _ = journals.recover(path, repair=True)
-        grades = {}
-        for row in previous:
-            key = (row["split"], row["task_id"])
-            if (key not in pending or key in grades or type(key[1]) not in (int, str)
-                    or row["source_sha256"] != digest or row["signature"] != self.signature()
-                    or row.get("artifact_hash") != self.records[key].get("artifact_hash")):
-                raise ValueError("Stale, duplicate or foreign grade")
-            if grade_outcome(row["score"]) not in ("correct", "incorrect", "invalid"):
-                raise ValueError("Unresolved grade in completed grade journal")
-            grades[key] = row
+        grades = self.saved_grades(pending, digest, repair=True)
         for key, task in pending.items():
             record = self.records[key]
             if key not in grades:
@@ -994,6 +1005,7 @@ class RunArtifacts:
                                complete=score.get("valid_answer"))
                 if score["correct"] is not None:
                     journals.append(path, row)
+                    grades[key] = row
                 else:
                     journals.append(self.file("grade_errors.jsonl"), row)
             else:
@@ -1008,8 +1020,19 @@ class RunArtifacts:
             write_json(self.record_path(key), record)
         if sha256(source) != digest:
             raise ValueError("Inference journal changed while grading")
+        if self.dataset in PLUS_NAMES:
+            self.write_plus_reports(self.settings, self.items, digest, grades=grades)
         if any(record["grade"].get("evaluation_error") for record in self.records.values()):
             raise RuntimeError("Unresolved evaluation error. Resume to grade saved predictions.")
+
+    def write_plus_reports(self, settings, items, digest, *, grades=None, replay=None):
+        """Project the same sealed submissions into two scores without invoking a grader."""
+        from las_mbpp.experiment_report import plus_reports
+
+        reports = plus_reports(self.run_id, settings, items, self.records, digest, grades or {}, replay)
+        for name, report in reports.items():
+            prefix = "replay." if replay is not None else ""
+            write_json(self.file(f"{prefix}{name}.json"), report)
 
     @cached_property
     def provenance(self):

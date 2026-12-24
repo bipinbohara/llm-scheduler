@@ -335,6 +335,75 @@ def test_release_through_native_runner(monkeypatch, tmp_path, local_endpoint, re
     assert len(local_endpoint) == before and journal.read_bytes() == original
 
 
+@pytest.mark.parametrize("dataset", ["mbpp-plus", "humaneval-plus"])
+@pytest.mark.parametrize("workflow", ["baseline", "las", "untrained"])
+def test_paired_plus_reports(monkeypatch, tmp_path, local_endpoint, replies, local_gate, dataset, workflow):
+    from las_mbpp import scoring
+    from las_mbpp.benchmarks import task_row
+    from las_mbpp.cli.plus_reports import rebuild
+    from las_mbpp.controls import cases
+    from las_mbpp.workflows import submission
+
+    problem, _, wrong, _ = cases(dataset)
+    key = problem["private"]["task_id"]
+    task = task_row(key, "Find the root.", problem["private"], split="test", release_hash="fixture")
+    task.update(problem, source_id=key)
+    monkeypatch.setattr(submission, "load_tasks", lambda *a, **k: [task])
+    monkeypatch.setattr(submission, "probe_grader", lambda plus: "synthetic-fixture-no-execution")
+    calls = []
+
+    def suites(task, program):
+        calls.append(program)
+        return dict(base=dict(status="pass", passed=1, total=1), plus=dict(status="fail", passed=0, total=1))
+
+    monkeypatch.setattr(scoring, "grade_plus", suites)
+    replies["content"] = lambda req: '{"selected_agent":"A"}' if "strict JSON" in req["messages"][0]["content"] else wrong
+    config = "configs/mbpp_local_baseline.yaml"
+    args = ["--dataset", dataset, "--output_dir", tmp_path, "--run_name", "synthetic-fixture"]
+    if workflow != "baseline":
+        config = "configs/mbpp_local_las.yaml"
+        args.extend(["--gate_model_name", local_gate[0], "--gate_threshold", 0])
+        args.extend(["--untrained_gate"] if workflow == "untrained" else ["--gate_checkpoint_path", local_gate[1]])
+    launch(monkeypatch, config, *args)
+    run, = (tmp_path / dataset).iterdir()
+    snapshot = json.loads((run / "experiment.json").read_text())
+    row, = snapshot["tasks"]
+    assert calls == [row["summary"]["final_code"]]
+    assert snapshot["summary"]["benchmark_scores"]["plus_pass_at_1"] == 0
+    before = len(local_endpoint)
+    journal = run / "experiment.tasks.jsonl"
+    original = journal.read_bytes()
+    paths = [run / f"experiment.{name}.json" for name in ("base", "augmented")]
+    base, augmented = reports = [json.loads(path.read_text()) for path in paths]
+    assert base["pass_at_1"] == 1 and augmented["pass_at_1"] == 0
+    assert not base["primary"] and augmented["primary"]
+    assert base["tasks"][0]["artifact_hash"] == augmented["tasks"][0]["artifact_hash"] == row["artifact_hash"]
+    assert "additional" not in base["tasks"][0] and augmented["tasks"][0]["additional"]["status"] == "fail"
+    assert "def " not in json.dumps(reports) and str(tmp_path) not in json.dumps(reports)
+    if workflow == "las":
+        assert base["checkpoint"]["sha256"] == checkpoint_identity(local_gate[1], 0)["sha256"]
+        assert base["checkpoint"]["load_outcome"] == "strict_load_succeeded"
+    elif workflow == "untrained":
+        assert base["checkpoint"]["condition"] == "untrained_gate"
+    else:
+        assert base["checkpoint"] == {}
+    for path in paths:
+        path.unlink()
+    rebuild(run)
+    assert [json.loads(path.read_text()) for path in paths] == reports
+    assert len(calls) == 1
+    launch(monkeypatch, config, *args, "--resume", run.name, "--grade_only")
+    assert len(calls) == 2 and len(local_endpoint) == before and journal.read_bytes() == original
+    for path, report in zip(paths, reports):
+        replay = json.loads((run / path.name.replace("experiment.", "experiment.replay.")).read_text())
+        assert replay == dict(report, grade_source="replay")
+        assert json.loads(path.read_text()) == report
+    with (run / "experiment.grades.jsonl").open("a") as stream:
+        stream.write((run / "experiment.grades.jsonl").read_text())
+    with pytest.raises(ValueError, match="duplicate"):
+        rebuild(run)
+
+
 def test_aliases_retry_identity_and_redirect(monkeypatch, tmp_path, local_endpoint, replies):
     import las_mbpp.local_models as models
 

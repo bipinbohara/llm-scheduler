@@ -4,7 +4,7 @@ import csv
 import hashlib
 import json
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from las_mbpp import journals
@@ -78,25 +78,57 @@ def intervals(spans, parent=None):
     return result
 
 
-def cost(work, rates):
-    """Opt-in local tariff only. Missing identity, coverage or rate is unknown."""
-    if not rates or not rates.get("unit") or not rates.get("version"):
-        return None
+def valuation(work, rates):
+    """Return the charge and the exact inputs preventing valuation, if any."""
+    if not rates:
+        return None, ["missing versioned tariff"]
+    issues = [f"missing tariff {k}" for k in ("version", "unit") if not rates.get(k)]
     if work["kind"] == "classifier":
-        seconds = work.get("elapsed_s")
-        if rates.get("classifier_per_second") is None or seconds is None:
-            return None
-        return seconds * rates["classifier_per_second"]
-    price = rates.get("models", {}).get(work["served_model"])
-    if not price or not work["usage_complete"] or work["served_model"] != work["requested_model"]:
+        if rates.get("classifier_per_second") is None:
+            issues.append("missing classifier_per_second")
+        if work.get("elapsed_s") is None:
+            issues.append("missing classifier elapsed_s")
+        if issues:
+            return None, issues
+        return work["elapsed_s"] * rates["classifier_per_second"], []
+
+    if not work.get("served_model"):
+        issues.append("missing served_model")
+    elif work["served_model"] != work["requested_model"]:
+        issues.append("served_model differs from requested_model")
+    else:
+        price = rates.get("models", {}).get(work["served_model"])
+        if price is None:
+            issues.append("missing tariff for served_model")
+        else:
+            if not work.get("deployment_id"):
+                issues.append("missing work deployment_id")
+            if not price.get("deployment_id"):
+                issues.append("missing tariff deployment_id")
+            elif work.get("deployment_id") and work["deployment_id"] != price["deployment_id"]:
+                issues.append("deployment_id differs from tariff")
+            issues.extend(f"missing {k}" for k in ("per_input_token", "per_raw_output_token") if price.get(k) is None)
+    if work.get("usage_source") == "conflict":
+        issues.append("conflicting usage")
+    elif not work["usage_complete"]:
+        missing = [f"missing {k}" for k in TOKENS if work.get(k) is None]
+        issues.extend(missing or ["incomplete usage"])
+    if issues:
+        return None, issues
+    amount = (work["input_tokens"] * price["per_input_token"]
+              + work["raw_output_tokens"] * price["per_raw_output_token"])
+    return amount, []
+
+
+def cost(work, rates):
+    return valuation(work, rates)[0]
+
+
+def missing_cost_reason(work, rates):
+    if work["cost"] is not None:
         return None
-    if price.get("deployment_id") != work["deployment_id"] or price.get("deployment_id") is None:
-        return None
-    if any(price.get(k) is None for k in ("per_input_token", "per_raw_output_token")):
-        return None
-    return (
-        work["input_tokens"] * price["per_input_token"] + work["raw_output_tokens"] * price["per_raw_output_token"]
-    )
+    issues = work["cost_issues"] if "cost_issues" in work else valuation(work, rates)[1]
+    return ", ".join(issues) or None
 
 
 def shared_charges(rates):
@@ -126,18 +158,9 @@ def shared_charges(rates):
     return allocations
 
 
-def missing_cost_reason(work, rates):
-    if work["cost"] is not None:
-        return None
-    if not rates or not rates.get("version") or not rates.get("unit"):
-        return "missing versioned tariff"
-    if work["kind"] == "classifier":
-        return "missing classifier rate or duration"
-    if work["served_model"] != work["requested_model"]:
-        return "unknown or mismatched served model"
-    if not work["usage_complete"]:
-        return "incomplete or conflicting usage"
-    return "missing rate for deployment"
+def cost_issues(work):
+    """Count affected physical operations per reason, independent of charge totals."""
+    return dict(Counter(reason for w in work for reason in w["cost_issues"]))
 
 
 def read_rows(path):
@@ -147,13 +170,110 @@ def read_rows(path):
     return rows
 
 
+def is_scheduler(call):
+    markers = (call["role_class"] == "scheduler", call["component"] == "router",
+               call["stage_name"] == "router_decision", call["agent_name"] == "las_router",
+               call["slot_id"] == "LAS")
+    if any(markers) and not all(markers):
+        raise ValueError("Inconsistent scheduler role or slot")
+    return all(markers)
+
+
+def check_gate(e):
+    for key in ("classifier_elapsed_s", "gate_elapsed_s", "classifier", "score", "threshold"):
+        value = e.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"Invalid gate measurement {key}")
+    expected = "passed_threshold_call_las" if e["score"] >= e["threshold"] else "below_threshold_skip_las"
+    if not e.get("span_id") or e["gate_decision"] != expected:
+        raise ValueError("Invalid gate span or threshold decision")
+
+
+def routing_event(e):
+    return (e["event"] in ("gate_result", "router_decision", "reused_call")
+            or e["event"] in ("span_started", "span_finished") and e["name"] == "router_decision"
+            or e["event"] == "span_finished" and e["name"] == "router.forward")
+
+
+def check_committed_routing(record, events):
+    """The sealed graph describes the selected attempt, never its abandoned predecessors."""
+    attempt = record["task_attempt"]
+    saved = [e for e in record["events"] if routing_event(e)]
+    logged = [e for e in events if e["task_attempt"] == attempt and routing_event(e)]
+    if len(saved) != len(logged):
+        raise ValueError("Missing or extra committed routing events")
+    for expected, actual in zip(saved, logged):
+        if expected != actual:
+            changed = sorted(k for k in expected.keys() | actual.keys()
+                             if k not in expected or k not in actual or expected[k] != actual[k])
+            raise ValueError(f"Committed routing event {expected['event']} differs in {changed}")
+    stages = [s for s in record["stages"] if s.get("gate_decision")]
+    decisions = [e for e in saved if e["event"] == "router_decision"]
+    calls = {c["call_id"]: c for c in record["calls"] if is_scheduler(c)}
+    if len(stages) != len(decisions) or len(stages) != sum(e["event"] == "gate_result" for e in saved):
+        raise ValueError("Missing or extra committed gate or routing decision")
+    for stage, decision in zip(stages, decisions):
+        expected = dict(
+            stage_index=stage["stage_index"], stage=stage["stage_name"], source_agent=stage["agent_name"],
+            classifier=stage["distilbert_score"], score=stage["gate_score"], threshold=stage["gate_threshold"],
+            classifier_elapsed_s=stage["gate_distilbert_latency_sec"], gate_elapsed_s=stage["gate_latency_sec"],
+            gate_decision=stage["gate_decision"], call_id=stage["router_call_id"], action=stage["las_action"] or None,
+        )
+        if any(decision.get(k) != v for k, v in expected.items()) or bool(decision["call_id"]) != stage["las_called"]:
+            raise ValueError("Committed gate differs from stage")
+        if stage["las_called"]:
+            call = calls.pop(decision["call_id"], {})
+            if (call.get("stage_index"), call.get("source_stage"), call.get("source_agent")) != (
+                decision["stage_index"], decision["stage"], decision["source_agent"]
+            ):
+                raise ValueError("Missing or mismatched committed scheduler call")
+    if calls:
+        raise ValueError("Unmatched committed scheduler call")
+
+
 def physical(events, deployments):
     """Join calls and reservations even if no task was committed. Do not count wrapper spans."""
     calls, pending, sends, actors, gates = {}, {}, [], {}, {}
     starts, executions, completed = {}, defaultdict(list), set()
     seen, ordinal = set(), defaultdict(list)
+    gate_events, scheduler_nodes, scheduled = {}, {}, {}
+    attempt = None
     for e in journals.delivery_events(events):
         kind = e["event"]
+        if kind == "task_started":
+            attempt = e["task_attempt"]
+        if kind in ("gate_result", "router_decision", "reused_call", "llm_call_started", "llm_call"):
+            if not attempt or e["task_attempt"] != attempt:
+                raise ValueError("Foreign routing or call attempt")
+        if kind == "span_started" and e["name"] == "router_decision":
+            parent = e["parent_span_id"]
+            gate = gates.get(parent)
+            if (not gate or gate["task_attempt_id"] != e["task_attempt"]
+                    or gate["decision"] != "passed_threshold_call_las" or e["span_id"] in scheduler_nodes):
+                raise ValueError("Scheduler node without matching gate")
+            scheduler_nodes[e["span_id"]] = parent
+        if kind in ("llm_call_started", "llm_call", "reused_call"):
+            reuse = kind == "reused_call"
+            cid = e["call_id"]
+            call = calls.get(cid) if reuse else e["call"]
+            if (not call or call["call_id"] != cid
+                    or call["task_attempt_id"] != (e["original_attempt"] if reuse else attempt)
+                    or reuse and (cid not in completed or e["original_attempt"] == attempt)):
+                raise ValueError("Invalid call attempt or reuse")
+            node = e["span_id"] if reuse else call["execution_id"]
+            parent = scheduler_nodes.get(node)
+            if is_scheduler(call) != bool(parent):
+                raise ValueError("Unmatched scheduler execution")
+            if parent:
+                if gates[parent]["task_attempt_id"] != attempt:
+                    raise ValueError("Foreign scheduler execution")
+                if kind == "llm_call":
+                    if scheduled.get(parent) != cid:
+                        raise ValueError("Mismatched scheduler completion")
+                elif parent in scheduled:
+                    raise ValueError("Duplicate scheduler execution for gate")
+                else:
+                    scheduled[parent] = cid
         if kind in ("llm_call_started", "llm_call"):
             c = e["call"]
             calls[c["call_id"]] = c
@@ -201,8 +321,10 @@ def physical(events, deployments):
                 elapsed_s=e["inclusive_seconds"],
             )
         elif kind == "gate_result":
+            check_gate(e)
             if e["span_id"] in gates:
                 raise ValueError("Duplicate gate result")
+            gate_events[e["span_id"]] = e
             gates[e["span_id"]] = dict(
                 kind="classifier",
                 task_attempt_id=e["task_attempt"],
@@ -221,10 +343,22 @@ def physical(events, deployments):
                 preview_clipped=None,
             )
         elif kind == "router_decision":
-            gate = gates[e["span_id"]]
-            if "scheduler_call_id" in gate or gate["decision"] != e["gate_decision"]:
+            sid = e["span_id"]
+            gate = gates.get(sid)
+            fields = ("task_attempt", "stage_index", "stage", "source_agent", "gate_decision",
+                      "classifier_elapsed_s", "gate_elapsed_s", "classifier", "score", "threshold")
+            if (not gate or "scheduler_call_id" in gate
+                    or any(e.get(k) != gate_events[sid][k] for k in fields)):
                 raise ValueError("Duplicate or inconsistent routing decision")
+            if gate["decision"] == "passed_threshold_call_las":
+                if scheduled.get(sid) != e["call_id"] or e["call_id"] not in completed:
+                    raise ValueError("Missing or mismatched scheduler call")
+            elif e["call_id"] is not None or e["action"] is not None:
+                raise ValueError("Skipped gate has scheduler activity")
             gate.update(action=e["action"], scheduler_call_id=e["call_id"], preview_clipped=e["preview_clipped"])
+        elif kind == "span_finished" and e["name"] == "router.forward" and e["status"] == "ok":
+            if "scheduler_call_id" not in gates.get(e["span_id"], {}):
+                raise ValueError("Completed routing span without decision")
         elif kind == "work_reserved":
             key, cid = e["work_id"], e["call_id"]
             prior = ordinal[cid]
@@ -331,6 +465,10 @@ def check_committed_work(record, sends, pending):
         expected = call.get("prior_work", []) + current
         if (cid in seen or pending or not actual or len(actual) != len(expected)
                 or len(current) != (call["attempts"] or 0)
+                or any(call[k] != actual[-1][k] for k in ("slot_id", "role_class", "deployment_id"))
+                # A resumed call with an exhausted budget can terminate using only prior work.
+                or (current and any(call[k] != actual[-1][k] for k in ("execution_id", "task_attempt_id")))
+                or call["assigned_model"] != actual[-1]["requested_model"]
                 or call.get("repair_of") != actual[-1]["repair_of"]
                 or (actual[-1]["status"] == "ok") != call["ok"]):
             raise ValueError("Committed call missing or inconsistent physical evidence")
@@ -471,17 +609,15 @@ def reconstruct(path, cell, rates=None, allocations=None):
                 if e["run_id"] != run or e["task_id"] not in ids or ids[e["evaluation_index"]] != e["task_id"]:
                     raise ValueError("Foreign event")
                 e.pop("protected_response", None)
-                if e["event"] == "span_finished" and e["kind"] == "node":
+                if routing_event(e) or (e["event"] == "span_finished" and e["kind"] == "node"):
                     events[e["task_id"]].append(e)
-                if e["event"] in {
+                elif e["event"] in {
                     "task_started",
                     "llm_call_started",
                     "llm_call",
                     "work_reserved",
                     "work_reconciled",
                     "http_result",
-                    "gate_result",
-                    "router_decision",
                     "skipped_slot",
                 }:
                     events[e["task_id"]].append(e)
@@ -549,6 +685,8 @@ def reconstruct(path, cell, rates=None, allocations=None):
             and record["task_attempt"] != task.get("task_attempt")
         ):
             raise ValueError("Missing task lineage")
+        if record:
+            check_committed_routing(record, logs)
         sends, actors, gates, pending = physical(logs, profile.get("deployments", {}))
         if record:
             check_committed_work(record, sends, pending)
@@ -602,9 +740,9 @@ def reconstruct(path, cell, rates=None, allocations=None):
                 deployment, charge, share, amount = allocations.pop(w["work_id"])
                 if deployment != w.get("deployment_id") or w["served_model"] != w["requested_model"]:
                     raise ValueError("Unverified shared charge identity")
-                w.update(charge_id=charge, batch_share=share, cost=amount)
+                w.update(charge_id=charge, batch_share=share, cost=amount, cost_issues=[])
             else:
-                w["cost"] = cost(w, rates)
+                w["cost"], w["cost_issues"] = valuation(w, rates)
             w["missing_cost_reason"] = missing_cost_reason(w, rates)
         for a in actors:
             a.update(task_key=task_key, run_id=run)
@@ -678,6 +816,7 @@ def reconstruct(path, cell, rates=None, allocations=None):
             scorer_version=grade.get("scorer_version"),
             components_ref=[run, selected, "grade"],
             cost=sum(charges) if priced else None,
+            cost_issues=cost_issues(sends + gates),
             history_hash=digest(
                 [
                     [[g["phase"], g["agent_id"], g["decision"], g["action"]] for g in gates],
@@ -768,6 +907,7 @@ def export(root, campaign, rates_path=None):
                 sensitivity=sensitivity,
                 constrained_accuracy=constrained,
                 cost=measure(costs, (rates or {}).get("unit")),
+                cost_issues=dict(sum((Counter(r["cost_issues"]) for r in rows), Counter())),
                 mean_cost=sum(costs) / len(costs) if complete else None,
             )
         )
@@ -777,6 +917,7 @@ def export(root, campaign, rates_path=None):
         chat=work_summary(work),
         classifier=measure([g["elapsed_s"] for g in gates], "seconds"),
         cost=measure([w["cost"] for w in work + gates], rates.get("unit") if rates else None),
+        cost_issues=cost_issues(work + gates),
         logical_latency=measure(list({w["call_id"]: w["logical_elapsed_s"] for w in work}.values()), "seconds"),
         actor_latency=measure([a["elapsed_s"] for a in actors], "seconds"),
         pending_work=sum(len(t["pending_work"]) for t in tasks),
@@ -822,6 +963,7 @@ def export(root, campaign, rates_path=None):
                     grain=field,
                     key=name,
                     cost=measure([w["cost"] for w in subset], report["cost_unit"]),
+                    cost_issues=cost_issues(subset),
                     **work_summary(subset),
                 )
 

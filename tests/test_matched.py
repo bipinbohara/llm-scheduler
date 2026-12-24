@@ -421,6 +421,40 @@ def test_native_journals_replay_and_export(tmp_path, monkeypatch, wire):
         assert "unique-tail-marker" not in (out / "requests.jsonl").read_text()
 
 
+@pytest.mark.parametrize("track", ["mbppplus", "humanevalplus"])
+def test_matched_plus_reports_by_condition(tmp_path, wire, monkeypatch, track):
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    problem, _, wire.answer, _ = cases(dataset_name(track))
+    cell = report["cells"][0]
+    cell["rule"]["primary_metric"] = "plus_pass_at_1"
+    report["cells"] = [dict(cell, track=track, condition=c) for c in CONDITIONS]
+    report["planned"] = len(CONDITIONS)
+
+    def select(args, *unused):
+        row = task_row("fixture", "Find the root.", problem["private"], matched=True, split="test",
+                       source_id="fixture", release_hash="fixture", observation_sha256=digest("public"),
+                       debate_models=placement(dict.fromkeys("ABC", WORKER), args.matched["condition"]))
+        row.update(problem)
+        return [[row]]
+
+    monkeypatch.setattr(las, "select_tasks", select)
+    monkeypatch.setattr(submission, "probe_grader", lambda plus: "synthetic-fixture-no-execution")
+    monkeypatch.setattr(scoring, "grade_plus", lambda *a: {
+        "base": dict(status="pass", passed=1, total=1), "plus": dict(status="fail", passed=0, total=1),
+    })
+    matrix.execute(report, root, tmp_path / "fixture")
+    analysis.export(root, report)
+    rows = analysis.read_rows(root / "analysis/tasks.jsonl")
+    assert len(rows) == len(CONDITIONS)
+    for cell, task in zip(report["cells"], rows):
+        path = matrix.cell_path(root, cell)
+        for name, passed in (("base", 1), ("augmented", 0)):
+            result = json.loads((path / f"experiment.{name}.json").read_text())
+            assert result["condition"] == task["condition"] == cell["condition"]
+            assert result["tasks"][0]["artifact_hash"] == task["artifact_hash"]
+            assert result["pass_at_1"] == passed == (task["score"] if result["primary"] else task["base_pass"])
+
+
 def test_interrupted_retry_resumes_remaining_budget(tmp_path, wire, monkeypatch):
     root, report = fixture_campaign(tmp_path, wire, monkeypatch)
     wire.statuses = [503, 503, 200]
@@ -535,6 +569,15 @@ def test_partial_cost_and_quality():
     assert analysis.cost(work, prices) == pytest.approx(1.6, abs=1e-9)
     assert analysis.cost(dict(work, served_model=None), prices) is None
     assert analysis.cost(dict(work, usage_complete=False), prices) is None
+    assert analysis.valuation(dict(work, served_model=None), prices)[1] == ["missing served_model"]
+    assert analysis.valuation(dict(work, deployment_id="other"), prices)[1] == ["deployment_id differs from tariff"]
+    assert analysis.valuation(dict(work, usage_complete=False, usage_source="conflict"), prices)[1] == ["conflicting usage"]
+    assert analysis.valuation(dict(kind="classifier"), prices)[1] == [
+        "missing classifier_per_second", "missing classifier elapsed_s"
+    ]
+    assert analysis.valuation(work, dict(prices, version=None, unit=None))[1] == [
+        "missing tariff version", "missing tariff unit"
+    ]
     base = dict(
         admitted=True,
         submitted=True,
@@ -596,6 +639,25 @@ def test_exclusive_batch_charge(tmp_path, wire, monkeypatch):
     assert all(w["cost_unit"] == "credits" for w in priced)
     rollups = analysis.read_rows(out / "rollups.jsonl")
     assert sum(r["cost"]["total"] for r in rollups if r["grain"] == "served_model") == 22
+    del rates["models"][WORKER]["per_raw_output_token"]
+    del rates["models"][SCHEDULER]
+    rebuild()
+    summary = json.loads((out / "summary.json").read_text())
+    reason = "missing per_raw_output_token"
+    assert summary["cost"]["total"] is None and summary["cost"]["known"] == 21
+    assert summary["cost"]["missing"] == 1 and summary["cost_issues"] == {reason: 1}
+    original, homogeneous = summary["cells"]
+    assert original["cost_issues"] == {reason: 1} and original["mean_cost"] is None
+    assert homogeneous["cost_issues"] == {} and homogeneous["mean_cost"] == 16
+    for row in analysis.read_rows(out / "requests.jsonl"):
+        assert row["missing_cost_reason"] == (reason if row["served_model"] == WORKER else None)
+    rates["models"][WORKER]["per_raw_output_token"] = 0
+    del rates["classifier_per_second"]
+    rebuild()
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["cost"]["total"] is None and summary["cost"]["known"] == 22
+    assert summary["cost_issues"] == {"missing classifier_per_second": 2}
+    assert all(r["cost"] is None for r in analysis.read_rows(out / "tasks.jsonl"))
     rates["shared_charges"].append(dict(charge, charge_id="again"))
     with pytest.raises(ValueError, match="shared"):
         rebuild()
@@ -755,6 +817,72 @@ def test_gate_measured_before_interrupted_scheduler(tmp_path, wire, monkeypatch)
     assert gates[0]["elapsed_s"] == 0.01 and gates[0]["action"] is None
     assert gates[0]["started_at"] <= gates[0]["ended_at"]
     assert gates[0]["decision"] == "passed_threshold_call_las"
+
+
+def test_reject_inconsistent_gate_and_scheduler(tmp_path, wire, monkeypatch):
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    matrix.execute(report, root, tmp_path / "fixture")
+    cell = matrix.cell_path(root, report["cells"][0])
+    path = cell / "experiment.events.jsonl"
+    events = analysis.read_rows(path)
+    gate = next(e for e in events if e["event"] == "gate_result")
+    decision = next(e for e in events if e["event"] == "router_decision")
+    worker = next(e for e in events if e["event"] == "llm_call_started")
+    scheduler = next(e for e in events if e["event"] == "llm_call_started" and e["call_id"] == decision["call_id"])
+
+    def reject(rows, message):
+        path.write_bytes(b"".join(map(journals.json_line, rows)))
+        with pytest.raises(ValueError, match=message):
+            analysis.export(root, report)
+        assert not (root / "analysis/summary.json").exists()
+
+    reject([e for e in events if e not in (gate, decision)], "routing")
+    reject(events + [gate], "routing")
+    for target, change in (
+        (gate, dict(classifier_elapsed_s=0.02)), (gate, dict(classifier_elapsed_s=-1)),
+        (decision, dict(call_id="unknown")), (decision, dict(call_id=worker["call_id"])),
+        (decision, dict(task_attempt="other")), (decision, dict(action="refinement")),
+    ):
+        reject([dict(e, **change) if e is target else e for e in events], "routing")
+    for field, value in (("slot_id", "A"), ("role_class", "worker"), ("agent_name", "other")):
+        reject([dict(e, call=dict(e["call"], **{field: value})) if e is scheduler else e
+                for e in events], "scheduler")
+    # A changed link in both event copies still disagrees with the sealed stage.
+    tasks = cell / "experiment.tasks.jsonl"
+    record, = analysis.read_rows(tasks)
+    next(e for e in record["events"] if e["event"] == "router_decision")["call_id"] = worker["call_id"]
+    tasks.write_bytes(journals.json_line(record))
+    decision["call_id"] = worker["call_id"]
+    # Validate even when the independent grade journal has not yet been written.
+    (cell / "experiment.grades.jsonl").write_bytes(b"")
+    reject(events, "stage")
+
+
+def test_skipped_gate_has_no_scheduler(tmp_path, wire, monkeypatch):
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    monkeypatch.setattr(las, "get_or_create_gate_scorer", lambda **kw: Gate(0))
+    matrix.execute(report, root, tmp_path / "fixture")
+    analysis.export(root, report)
+    gates = analysis.read_rows(root / "analysis/classifier.jsonl")
+    assert len(gates) > 2 and all(g["scheduler_call_id"] is None for g in gates)
+    assert all(g["decision"] == "below_threshold_skip_las" for g in gates)
+
+
+def test_reused_scheduler_does_not_duplicate_send(tmp_path, wire, monkeypatch):
+    root, report = fixture_campaign(tmp_path, wire, monkeypatch)
+    with monkeypatch.context() as m:
+        def interrupt(*args):
+            raise KeyboardInterrupt
+
+        m.setattr(las.RunArtifacts, "save", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            matrix.execute(report, root, tmp_path / "fixture")
+    matrix.execute(report, root, tmp_path / "fixture")
+    analysis.export(root, report)
+    gates = analysis.read_rows(root / "analysis/classifier.jsonl")
+    assert len(wire.sent) == 4 and len(gates) == 3
+    assert gates[0]["abandoned"] and not gates[1]["abandoned"]
+    assert gates[0]["scheduler_call_id"] == gates[1]["scheduler_call_id"]
 
 
 def test_all_public_roles_transport_recovery(wire):
