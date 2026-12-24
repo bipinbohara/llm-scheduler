@@ -87,7 +87,11 @@ def _start(container, payload, timeout):
 def probe_grader(plus=False):
     try:
         with grader_lease():
-            if plus:
+            if plus and os.getenv("LAS_OFFLINE") == "1":
+                image = os.environ.get("LAS_EVALPLUS_IMAGE", "")
+                if not image.startswith("sha256:") or len(image) != 71:
+                    raise RuntimeError("Offline EvalPlus needs LAS_EVALPLUS_IMAGE pinned by image ID")
+            elif plus:
                 ca = os.getenv("REQUESTS_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt")
                 build = subprocess.run([*DOCKER, "build", "--quiet", "--secret", f"id=ca,src={ca}", "-"],
                                        input=PLUS_BUILD, text=True, capture_output=True, check=True, timeout=600)
@@ -95,6 +99,8 @@ def probe_grader(plus=False):
             else:
                 image = BASE
                 if subprocess.run([*DOCKER, "image", "inspect", image], capture_output=True, timeout=10, check=False).returncode:
+                    if os.getenv("LAS_OFFLINE") == "1":
+                        raise RuntimeError("Missing pinned offline grader image")
                     subprocess.run([*DOCKER, "pull", image], capture_output=True, check=True, timeout=180)
             if _invoke(image, {"probe": plus}, 120) != {"ready": True}:
                 raise RuntimeError("Grader preflight failed")

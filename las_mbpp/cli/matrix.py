@@ -1,0 +1,349 @@
+"""Matched local LAS campaigns. Only the explicitly authorized pilot operation sends requests."""
+
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from las_mbpp import journals
+from las_mbpp.benchmarks import dataset_name
+from las_mbpp.checkpoints import verified_gate
+from las_mbpp.config import DEFAULT_GATE_CHECKPOINT, DEFAULT_RESULTS_DIR, PROJECT_ROOT
+from las_mbpp.controls import validate_grader
+from las_mbpp.keys import load_env_file
+from las_mbpp.local_models import LocalChatClient, bindings
+from las_mbpp.matched import (
+    CONDITIONS,
+    POOL,
+    SCHEDULER,
+    WORKER,
+    deployments,
+    digest,
+    frozen,
+    profile,
+)
+from las_mbpp.releases import sha256
+from las_mbpp.run_artifacts import now, write_json
+from las_mbpp.workflows.submission import select_tasks
+
+
+def lineage():
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=PROJECT_ROOT, text=True).strip()
+
+    try:
+        source = dict(
+            branch=git("branch", "--show-current"),
+            commit=git("rev-parse", "HEAD"),
+            dirty=bool(git("status", "--porcelain")),
+        )
+    except (OSError, subprocess.CalledProcessError):
+        source = dict(branch=None, commit=None, dirty=None)
+    root = PROJECT_ROOT / "las_mbpp"
+    source["source_hash"] = digest({str(p.relative_to(root)): sha256(p) for p in sorted(root.rglob("*.py"))})
+    return source
+
+
+def child_args(cell, path, checkpoint, resume=False, replay=False):
+    args = [
+        "--llm_api",
+        "local",
+        "--model",
+        WORKER,
+        "--las_llm_api",
+        "local",
+        "--las_model",
+        SCHEDULER,
+        "--temperature",
+        "0.7",
+        "--las_temperature",
+        "0",
+        "--task_concurrency",
+        "1",
+        "--format_retries",
+        "2",
+        "--splits",
+        "test",
+        "--limit_per_split",
+        "0",
+        "--dataset",
+        dataset_name(cell["track"]),
+        "--task_ids",
+        json.dumps(cell["ids"]),
+        "--gate_checkpoint_path",
+        str(checkpoint),
+        "--result_file",
+        str(path / "experiment.json"),
+        "--export_every",
+        "100",
+    ]
+    if cell["track"] == "math500":
+        args += ["--math_grader", "prm800k"]
+    if cell["track"].startswith("hiddenbench"):
+        args += ["--vote_mode", "strict"]
+    if resume or replay:
+        args += ["--resume", cell["run_id"]]
+    if replay:
+        args += ["--grade_only"]
+    return args
+
+
+def plan(directory, cohort, seed=1234, point="native"):
+    contract, ids = frozen(directory)
+    cells = [
+        profile(contract, cohort, track, selection, condition, seed, point)
+        for track, selection in ids[cohort].items()
+        for condition in CONDITIONS
+    ]
+    return dict(
+        **lineage(),
+        cohort=cohort,
+        planned=sum(len(c["ids"]) for c in cells),
+        rows_per_condition=sum(map(len, ids[cohort].values())),
+        cells=cells,
+        selection_sha256=digest(ids[cohort]),
+        deployment_status="unchecked",
+        gate_status="unchecked",
+    )
+
+
+def create_campaign(root):
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    path = root / f"{stamp}-{uuid4().hex[:12]}"
+    path.mkdir(mode=0o700)
+    journals.sync_directory(root)
+    return path
+
+
+def cell_path(root, cell):
+    return root / "las" / cell["track"] / cell["condition"]
+
+
+def gate_probe(las, scorer):
+    """Exercise the loaded classifier and native threshold without sending a request."""
+    class SchedulerProbe:
+        requested = False
+
+        def call(self, **kwargs):
+            self.requested = True
+            return dict(ok=True, output_text='{"action":"refinement"}')
+
+    scheduler = SchedulerProbe()
+    code = "def identity(x): return x"
+    result = las.evaluate_gate_and_las(
+        task=dict(description="Return x unchanged.", dataset="mbpp-plus"),
+        stage_index=1,
+        stage_name="debate_initial",
+        agent_name="debate_agent_A",
+        code_text=code,
+        row_snapshot=dict(function_name_from_tests="identity", output_code=code, tests_passed=1, tests_total=1),
+        eval_result=dict(pass_count=1, total_count=1),
+        local_agreement_score=0,
+        history_score=0,
+        gate_config=las.GateConfig(0.85, 0.07, 0.06, 0.02, 0.803),
+        scorer=scorer,
+        las_client=scheduler,
+        las_model=SCHEDULER,
+        las_llm_api="local",
+    )
+    expected = 0.85 * result.distilbert_score + 0.06 * result.spec_adherence_score
+    if (
+        not 0 <= result.distilbert_score <= 1
+        or abs(expected - result.gate_score) > 1e-9
+        or scheduler.requested != (expected >= 0.803)
+    ):
+        raise RuntimeError("Unexpected native gate decision")
+    return dict(
+        classifier_score=result.distilbert_score,
+        score=result.gate_score,
+        input_width=result.gate_input_tokens,
+        elapsed_s=result.gate_latency_sec,
+        decision=result.gate_decision,
+        scheduler_requested=scheduler.requested,
+        scheduler="offline fixture",
+    )
+
+
+def preflight(report, checkpoint):
+    """Offline only. Verify all inputs even when an independent prerequisite is missing."""
+    from las_mbpp.workflows import mbpp_las_distilbert as las
+
+    failures = []
+    if not report["commit"]:
+        failures.append("Missing repository lineage")
+    registry = None
+    try:
+        registry, report["deployments"] = deployments(bindings())
+        LocalChatClient(max_tokens=None, temperature=0.7, registry=registry)
+        report["deployment_status"] = "configured, unprobed"
+    except (OSError, ValueError, RuntimeError) as exc:
+        failures.append(f"deployments: {type(exc).__name__}")
+        report["deployment_status"] = "blocked"
+    try:
+        verified_gate(checkpoint)
+        scorer = las.get_or_create_gate_scorer(
+            model_name=las.DEFAULT_GATE_MODEL_NAME, checkpoint_path=checkpoint, max_length=512
+        )
+        if scorer.checkpoint["load_outcome"] != "strict_load_succeeded":
+            raise ValueError("Gate did not load")
+        report.update(
+            gate_status="strict load and forward",
+            checkpoint=scorer.checkpoint,
+            gate_probe=gate_probe(las, scorer),
+        )
+    except (OSError, ValueError, RuntimeError, ImportError) as exc:
+        failures.append(f"gate: {exc}")
+        report["gate_status"] = "blocked"
+    checks = report["tracks"] = {}
+    for cell in report["cells"]:
+        track = cell["track"]
+        args = las.parse_args(child_args(cell, Path("."), checkpoint), cell)
+        if track not in checks:
+            info = checks[track] = dict(blockers=[], loaded=0, grader="unchecked")
+            try:
+                (rows,) = select_tasks(args, ["test"], None)
+                info.update(
+                    loaded=len(rows),
+                    release_hash=rows[0]["release_hash"],
+                    observation_hash=digest([r["observation_sha256"] for r in rows]),
+                    max_slots=max(len(r["debate_models"]) for r in rows),
+                )
+                validate_grader(args.dataset, rows[0].get("checker"))
+                info["grader"] = "positive, negative and malformed passed"
+            except (OSError, ValueError, KeyError, RuntimeError, ImportError, subprocess.SubprocessError) as exc:
+                info["blockers"].append(str(exc))
+        cell["blockers"] = failures + checks[track]["blockers"]
+    report["blocked_cells"] = sum(bool(c["blockers"]) for c in report["cells"])
+    return registry
+
+
+def execute(report, root, checkpoint, replay=False):
+    from las_mbpp.workflows import mbpp_las_distilbert as las
+
+    replay_failures = []
+    snapshots = {}
+    for cell in report["cells"]:
+        path = cell_path(root, cell)
+        if cell["blockers"] or replay and not (path / "run_config.json").exists():
+            continue
+        profile = dict(
+            cell,
+            experiment_id=root.name,
+            deployments=report["deployments"],
+            branch=report["branch"],
+            commit=report["commit"],
+            source_hash=report["source_hash"],
+            run_id=f"{root.name}-{cell['track']}-{cell['condition']}",
+        )
+        resume = (path / "run_config.json").is_file()
+        args = child_args(profile, path, checkpoint, resume, replay)
+        try:
+            las.main(args, matched=profile, snapshots=snapshots)
+        except RuntimeError as exc:
+            if not replay:
+                raise
+            replay_failures.append(str(exc))
+    if replay_failures:
+        raise RuntimeError("Unresolved regrades: " + ", ".join(replay_failures))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["plan", "preflight", "pilot", "resume", "regrade", "aggregate"])
+    parser.add_argument("--requirements", type=Path)
+    parser.add_argument("--cohort", choices=["pilot", "study"], default="pilot")
+    parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--operating-point", default="native")
+    parser.add_argument("--root", type=Path, default=DEFAULT_RESULTS_DIR)
+    parser.add_argument("--campaign", type=Path)
+    parser.add_argument("--gate", type=Path, default=DEFAULT_GATE_CHECKPOINT)
+    parser.add_argument("--authorize-local", action="store_true")
+    parser.add_argument("--rates", type=Path)
+    parser.add_argument(
+        "--hidden-limits",
+        type=Path,
+        help="Optional JSON declaration with seconds, cost, unit and valuation version",
+    )
+    args = parser.parse_args(argv)
+    if args.action in ("preflight", "pilot", "resume"):
+        load_env_file()
+    os.environ.update(LAS_OFFLINE="1", HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", LAS_LOCAL_ONLY="1")
+    os.environ.setdefault("LAS_WORKER_ATTEMPTS", "3")
+    action = args.action
+    if action in ("pilot", "resume") and (not args.authorize_local or args.cohort != "pilot"):
+        parser.error("Only an explicitly authorized development pilot can dispatch")
+    if action in ("resume", "aggregate", "regrade") and not args.campaign:
+        parser.error("--campaign required")
+    if action not in ("aggregate", "regrade") and not args.requirements:
+        parser.error("--requirements required")
+    if action in ("aggregate", "regrade", "resume"):
+        root = args.campaign.resolve(strict=True)
+        saved = json.loads((root / "campaign.json").read_text())
+        if saved["experiment_id"] != root.name:
+            raise ValueError("Campaign identity differs")
+        if action in ("aggregate", "regrade"):
+            from las_mbpp.analysis import export
+
+            with journals.open_writer_lock(root / ".campaign.lock") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if action == "aggregate":
+                    return export(root, saved, args.rates)
+                return execute(saved, root, args.gate, replay=True)
+    report = plan(args.requirements, args.cohort, args.seed, args.operating_point)
+    if args.hidden_limits:
+        limits = json.loads(args.hidden_limits.read_text())
+        if (
+            set(limits) != {"seconds", "cost", "unit", "version"}
+            or not limits["unit"]
+            or not limits["version"]
+            or any(
+                type(limits[k]) not in (int, float) or not 0 <= limits[k] < float("inf")
+                for k in ("seconds", "cost")
+            )
+        ):
+            parser.error("Invalid HiddenBench declaration")
+        report["hidden_limits"] = limits
+    if action == "plan":
+        print(json.dumps(report))
+        return
+    registry = preflight(report, args.gate)
+    if action == "preflight":
+        print(json.dumps(report))
+        return 1 if report["blocked_cells"] else 0
+    if report["blocked_cells"] == len(report["cells"]):
+        raise RuntimeError("Pilot blocked. Review offline preflight.")
+    if report["blocked_cells"]:
+        print(f"Partial pilot only: {report['blocked_cells']} cells blocked before admission", file=sys.stderr)
+    if action == "pilot":
+        root = create_campaign(args.root.resolve())
+    with journals.open_writer_lock(root / ".campaign.lock") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if action == "resume":
+            if saved.get("hidden_limits") != report.get("hidden_limits"):
+                raise ValueError("HiddenBench declaration changed")
+            for key in ("cells", "source_hash", "commit", "branch", "deployments", "checkpoint", "tracks"):
+                if saved[key] != report[key]:
+                    raise ValueError(f"Campaign provenance changed: {key}")
+            report = saved
+        else:
+            report.update(experiment_id=root.name, started_at=now(), ended_at=None)
+            write_json(root / "campaign.json", report)
+        # Probes are setup work, never charged to benchmark invocations.
+        probe = LocalChatClient(max_tokens=None, temperature=0, registry=registry)
+        for model in POOL:
+            result = probe.probe(model)
+            journals.append(root / "probes.jsonl", dict(model=model, observed=result["reported_model"], at=now()))
+        execute(report, root, args.gate)
+        report["ended_at"] = now()
+        report["status"] = "partial" if report["blocked_cells"] else "finished"
+        write_json(root / "campaign.json", report)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

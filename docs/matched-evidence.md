@@ -1,0 +1,103 @@
+# LAS matched profile evidence
+
+## Scope
+
+The target remote is `https://github.com/bipinbohara/llm-scheduler.git`. The initial fetch matched the audited SHA `232d1fe5fcde445ed9e838eff37777aa22469523`. Before opening the PR, a second fetch showed that `origin/run-local` had advanced by two commits to `1669068f2bfd9be9548d46f015a5e4496f5090d2`. The implementation on `codex/matched-local` was rebased onto that tip. Only the target repository changed. The read-only requirements files verified against the following SHA-256 values.
+
+| Input | Digest |
+|---|---|
+| contract.json | `bbdb229ade24c481bd10a1fe49f83f913e628144865d5ab8ad689a6d611f4181` |
+| pilot-selection.json | `be7ccbaa3f73096a97758aec0a20ea5d388ea24052ca1f083649cbe9f83f469a` |
+| study-selection.json | `da116366b3745371993afa130c8bfd3f75ac33a5e5a1d5cf9ae0922de4d46a19` |
+| Ordered study map | `7ff5795e03177919778a23d5ab7ed5c171b9970e2135b80f42a2de6a82d04b39` |
+
+The effective profile is recorded separately in the plan, campaign and child settings. Its three total transport attempts override the historical contract's four. Validation used synthetic outputs and offline graders only. No live pilot, study, external model request or training took place.
+
+### Compatibility with the sampled pilot
+
+PR #4 added a 12-track sampled pilot. The matched path reuses its `distinct_workers` helper, `debate_models` assignments and shared gate snapshots. Matched tasks still bind the exact frozen IDs and reject `--model_assignment` overrides. The seven focused regression checks passed, including the sampled pilot's loopback test of assignments, votes, logs and resume. Its two-sample dry run retained 96 cells and 192 submissions.
+
+## Verification by control
+
+“Implemented and verified” below describes the specified offline behavior. It carries no live eligibility. Paths are relative to `las_mbpp/` unless shown otherwise. The tests are in `tests/test_matched.py`, `tests/test_run_local.py`, `tests/test_benchmarks.py` and `tests/test_experiment_logging.py`. The [runbook](matched-local.md) gives the field map and commands.
+
+| Control | Priority | Status | Path and native mapping | Test and observed result | Remaining blocker or limit |
+|---|---|---|---|---|---|
+| C01 | P1 | Implemented and verified | `cli/matrix.py`, `run_artifacts.py` map UTC campaign to cell run ID, settings, checkpoint and file locks | `test_frozen_cells`, `test_writer_collision` produced separate roots and refused a concurrent writer | Clean implementation commit and final host inventory must be recorded for collection |
+| C02 | P0 | Implemented and verified | `matched.py`, `benchmarks.py`, `releases.py`, `projections.json` bind typed IDs, release bytes, observations and quotas after native selection | `test_all_post_loader_pins` checked 28 and 4,884 ordered IDs, rejected drift. Five normalized prompt digests matched. All 200 Scheduling cases matched the reference | Local projection hashes are additional checks, independent of the external reference asset-manifest encoding |
+| C03 | P0 | Implemented but unverified | `local_models.py`, `matched.py` map aliases to local endpoints, deployment fingerprints, wire model and response echo | `test_injected_cap_or_swapped_model` and `test_aliases_retry_identity_and_redirect` rejected collisions, substitution, redirects and wrong echoes | Six actual deployments and their identity evidence are unavailable |
+| C04 | P0 | Implemented and verified | `workflows/submission.py`, `workflows/mbpp_las_distilbert.py` use ordered roster, per-slot worker and separate LAS | `test_native_grid_no_private_feedback` exercised all 112 scripted combinations. `test_original_decisions_unchanged` preserved exits and action order | Later histories can differ with real workers |
+| C05 | P0 | Blocked | `checkpoints.py`, `cli/matrix.gate_probe`, native `DistilBertPassrateScorer` and `evaluate_gate_and_las` require pinned bytes, strict state and forward pass | `test_gate_strict_plumbing_and_window` verified a small diagnostic classifier, 512-token window and native routing probe. Scripted threshold checks passed below, at and above 0.803 | Tracked file is a 134-byte LFS pointer. Need real weights, cached tokenizer/base and training lineage. All 12 non-code domains have unverified transfer |
+| C06 | P0 | Implemented but unverified | `cli/matrix.py`, `controls.py`, `evaluation.py` separate offline checks and authorized probes | Both preflights loaded all tracks. Twelve non-code positive, negative and malformed control sets passed. All 112 cells were visibly blocked | Gate and endpoints block all cells. Docker and pinned EvalPlus image additionally block 16 code cells |
+| C07 | P0 | Implemented and verified | `benchmarks.generation_args`, `local_models.inspect_wire`, `configs/mbpp_local_las.yaml` omit matched output ceilings, preserve preview and body separately | `test_all_public_roles_transport_recovery`, `test_injected_cap_or_swapped_model`, `test_native_journals_replay_and_export` caught a nested cap and preserved the long tail | Server capacity and real length finishes remain unknown |
+| C08 | P0 | Implemented and verified | `local_models.py`, `workflows/submission.py`, `journals.py` link send ordinals, public format repairs and native revisions | `test_matched_transport`, `test_format_exhaustion_preserves_single_graph`, `test_ballot_and_final_owners` verified attempts 1–3, no fourth, 409/500, permanent 400 and isolated retries | Remote ambiguous work requires reconciliation outside this client |
+| C09 | P1 | Implemented and verified | `journals.interrupted_calls`, `run_artifacts.TracedClient` and native commit/grade journals retain the old call, work IDs and remaining budget | `test_interrupted_retry_resumes_remaining_budget`, `test_repair_resume_uses_saved_decision`, `test_interrupted_after_seal`, `test_no_resend_with_unknown_dispatch` preserved work and blocked unknown dispatch | No exactly-once server claim. Cross-restart elapsed time stays unknown |
+| C10 | P0 | Implemented and verified | `workflows/submission.py` allowlists public fields. `prompts.evidence` and the gate receive only their respective inputs. Plus graph testing uses public checks | `test_native_grid_no_private_feedback` checked label, checker, test and owner canaries across workers, scheduler and ballots | Real model disclosures need review during the authorized pilot |
+| C11 | P0 | Partially implemented | `scoring.py`, `planning.py`, `math_grader.py`, `evaluation.py` and the existing guarded `code_grader.py` grade sealed artifacts | `test_noncode_controls`, `test_suite_components_without_execution`, `test_evalplus_oracle_pin` passed, including real PRM and TravelPlanner checks, mocked code components and local oracle source verification | Actual isolated base and augmented code execution could not run on this host |
+| C12 | P0 | Implemented and verified | `run_artifacts.replay` reconstructs sealed predictions and ballots, archives grade versions and compares public decisions | `test_sealed_replay_marks_parser_drift` and `test_native_journals_replay_and_export` detected drift and made zero additional inference requests | Replaying Plus submissions needs the grader image |
+| C13 | P1 | Implemented and verified | `telemetry.py`, `analysis.physical` join actor spans, gates, stage history, roster, skips and selected producer | `test_original_decisions_unchanged` and `test_permanent_failed_votes_missing_roster_and_late_reply` preserved dormant slots and incomplete ballots. `test_gate_measured_before_interrupted_scheduler` retained completed classifier work | Allocation conclusions await real task histories |
+| C14 | P1 | Implemented and verified | `telemetry.http_request`, `observe_http_result` and `analysis.py` distinguish logical calls and physical work | `test_native_journals_replay_and_export` reconstructed four calls, five sends, one failed 503, one retry and one recovery across two cells | Unknown reservations are reported separately |
+| C15 | P1 | Implemented and verified | `telemetry.py`, `analysis.intervals`, `experiment_report.distribution` use monotonic spans, body timing and linear percentiles | `test_matched_physical_coverage` produced eight cumulative, six occupied and two overlapping seconds. A late answer was discarded with usage preserved | P0 for ranking. Match cutoffs, concurrency, queues and warm-up before comparing |
+| C16 | P1 | Implemented and verified | `analysis.counters`, `experiment_report.call_metrics` use physical triples only | `test_matched_physical_coverage` reconciled all three schemas, 100 + 30 = 130, measured zero, conflicting and missing usage. Two-cell journal total was 650 | Real provider coverage unknown |
+| C17 | P1 | Implemented and verified | `analysis.cost`, `analysis.shared_charges`, `analysis.export` retain billing inputs, optional local linear tariff, exclusive batch shares and declared inclusive Hidden limits | `test_partial_cost_and_quality` verified missing prices and zero after admission. `test_exclusive_batch_charge` split a synthetic charge of 20 into 5 and 15, reconciled 22 overall and rejected double allocation | P0 for real cost. No user tariff, batch records or GPU measurements supplied. Only the documented valuation formulas are supported |
+| C18 | P1 | Implemented and verified | `analysis.export` rebuilds task, actor, send, classifier and grouped JSONL plus JSON and CSV summaries | `test_native_journals_replay_and_export` reconciled Original and a controlled cell. Duplicate and stale evidence was rejected | Synthetic cross-schema equivalence only. No cross-method quality or resource conclusion |
+
+## Run record
+
+Commands ran from the repository root using an existing Python 3.12 environment with the native dependency extras. The first sandboxed loopback run was blocked by socket permissions. The rerun used loopback access and a writable temporary directory. Initial regression tests demonstrated missing Calendar support, ambiguous math acceptance and absent matched placement before implementation.
+
+```bash
+git remote -v
+git fetch origin run-local
+git rev-parse origin/run-local
+git switch -c codex/matched-local origin/run-local
+# After committing the implementation and fetching the updated base
+git fetch origin run-local
+git rebase origin/run-local
+# Resolved five file conflicts, staged the resolutions and continued the rebase
+git rebase --continue
+git merge-base --is-ancestor origin/run-local HEAD
+export PATH="/tmp/mrtest/bin:$PATH"
+mkdir -p results/devtmp
+export TMPDIR="$PWD/results/devtmp" XDG_CACHE_HOME="$PWD/results/devtmp/cache"
+export LAS_OFFLINE=1 HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+export R=../feature-requirements/Unified-SOTA/Requirements
+export BENCHMARK_DATA_ROOT="$PWD/../feature-requirements/Unified-SOTA/Audit/cache/las"
+sha256sum "$R"/*.json
+bash scripts/run_pilot.sh --dry-run --samples 2
+python -m pytest -q --tb=short
+out=$(mktemp -d "$PWD/results/devtmp/verified.XXXXXXXX")
+for cohort in pilot study; do
+  python -m las_mbpp.cli.matrix plan --requirements "$R" --cohort "$cohort" > "$out/$cohort-plan.json"
+  python -m las_mbpp.cli.matrix preflight --requirements "$R" --cohort "$cohort" > "$out/$cohort-check.json"
+done
+git diff --check origin/run-local...HEAD
+/tmp/slr/env/bin/ruff check --no-cache --select E9,F las_mbpp tests
+```
+
+The rebased implementation at `1917e4a` produced the Python source digest `6188713ead3723ea1e6f0b6855d5f45374ac80bb6cbd1cddc816ade9af179fab` in both reports. Both plans exited 0 and produced 112 distinct cells. The pilot uses 28 IDs and 224 submissions. The study uses 4,884 per condition and 39,072 overall, with 4,879 per condition in the sensitivity cohort. Both preflights exited 1 for the reported asset and deployment blockers. A separate read-only comparison against `evorouter.masbench.scheduling_tasks` at `4aa99973e411fcd3619ab5f8f7c81260346335af` matched all 1,000 owner texts and all 200 solution sets using the same verified raw calendars. The comparison used only the reference adapter and no model.
+
+The rebased offline suite finished with **121 passed, 8 failed and 1 warning** in 99.31 seconds. The same eight tests failed before the rebase. Five failures reported a missing Docker executable. Three reported that `LAS_EVALPLUS_IMAGE` was unset. All eight stopped at the isolated grading prerequisite. The warning concerns Python 3.12 forking in a multithreaded lock test. The final diff whitespace check and Ruff checks for E9 and F passed. The tests used loopback servers or scripted transports. No candidate was executed on the host to bypass isolation.
+
+## Decision and smallest rerun
+
+The branch preserves the native learned-gate formula and action semantics. The new protocol changes public projections, placement, syntax recovery, strict ballot scoring and the code graph's permitted feedback. Scripted invariance covers equal inputs and replies. It does not establish agreement with an actual trained checkpoint. Treat changes to inputs, gate signals, placement, eligibility or stopping as a new comparison requiring fresh affected cells. Replay a pure scorer change on the same sealed answers.
+
+Recheck the eight Docker-dependent tests on a host with the pinned images. Run the gate preflight with the full state and all six bindings, then review the per-domain applicability and deployment evidence. After separate authorization, the new shared profile requires 224 distinct submitted keys, complete reconciliation and no unresolved grader errors or unauthorized observations. No study should start on the strength of these checks. Real quality, latency, reliability, usage completeness and cost all remain unestablished.
+
+After the [runbook setup](matched-local.md#setup), the focused rerun is
+
+```bash
+python -m pytest -q --tb=short \
+  tests/test_benchmarks.py::test_polynomial_oracle_and_augmented_failure \
+  tests/test_core_utils.py::test_evaluate_code_passes_simple_task \
+  tests/test_run_local.py::test_baseline_config_resumes_after_interruption \
+  tests/test_run_local.py::test_las_config_uses_separate_router_and_strict_checkpoint \
+  tests/test_run_local.py::test_gate_pointer_and_native_timeout \
+  'tests/test_run_local.py::test_release_through_native_runner[mbpp-plus]' \
+  'tests/test_run_local.py::test_release_through_native_runner[humaneval-plus]' \
+  tests/test_run_local.py::test_private_test_failure_does_not_return_hidden_assertions
+python -m las_mbpp.cli.matrix preflight --requirements "$R" --gate "$GATE" --cohort pilot
+```
+
+MASRouter-v2, EvoRouter and MASRubric require no source edits or automatic reruns for this change. Compare the untrained MASRouter-v2 pilot and trained EvoRouter pilot as separate variants, resolve their worker policies and controller scopes, and keep missing measurements. MASRubric's separate controller and retrieval lineage remain its own prerequisites. Recollect only sibling cells whose actual comparison inputs or policies must change.

@@ -21,7 +21,7 @@ Secrets belong in `.env`, using `.env.example` as the template. The config runne
 
 ## Local models
 
-Install with `pip install -e ".[local]"`. Use `--llm_api local --model <name>` for either runner. With LAS, use `--las_llm_api local --las_model <name>` to select an independent router model. Use `--max_tokens` and `--las_max_tokens` to set the output caps. The router inherits the worker backend, model, and cap when the separate flags are omitted. The local smoke YAML files select distinct worker and router profiles.
+Install with `pip install -e ".[local]"`. Use `--llm_api local --model <name>` for either runner. With LAS, use `--las_llm_api local --las_model <name>` to select an independent router model. For legacy demos only, use `--max_tokens` and `--las_max_tokens` to set the output caps. The router inherits the worker backend, model, and cap when the separate flags are omitted. The local smoke YAML files select distinct worker and router profiles.
 
 | Tier | Model | Default API base | Environment prefix |
 | --- | --- | --- | --- |

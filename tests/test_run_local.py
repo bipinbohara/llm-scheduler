@@ -284,7 +284,7 @@ def test_gate_pointer_and_native_timeout(tmp_path):
 @pytest.mark.skipif(not os.getenv("BENCHMARK_DATA_ROOT"), reason="requires pinned benchmark cache and grader runtimes")
 @pytest.mark.parametrize("dataset", [
     "mmlu", "gsm8k", "masbench-reasoning", "masbench-scheduling", "hiddenbench-hidden", "hiddenbench-full",
-    "natural-plan-meeting", "medxpertqa-text", "travelplanner-sole", "math500", "mbpp-plus", "humaneval-plus",
+    "natural-plan-meeting", "natural-plan-trip", "natural-plan-calendar", "medxpertqa-text", "travelplanner-sole", "math500", "mbpp-plus", "humaneval-plus",
 ])
 def test_release_through_native_runner(monkeypatch, tmp_path, local_endpoint, replies, dataset):
     from las_mbpp.benchmarks import load_tasks
@@ -297,6 +297,8 @@ def test_release_through_native_runner(monkeypatch, tmp_path, local_endpoint, re
         options = ["--vote_mode", "strict"]
     elif dataset.endswith("-plus"):
         answer = private["prompt"] + private["canonical_solution"]
+    elif dataset in ("natural-plan-trip", "natural-plan-calendar"):
+        answer = private["golden_plan"]
     elif dataset == "natural-plan-meeting":
         answer = " ".join(private["golden_plan"])
     elif dataset == "masbench-scheduling":
@@ -408,11 +410,11 @@ def test_public_format_retry(monkeypatch, tmp_path, local_endpoint, replies, fir
            "--format_retries", 1)
     run, = (tmp_path / "gsm8k").iterdir()
     record, = journal_rows(run / "experiment.tasks.jsonl")
-    assert len(record["output_attempts"]) == count and len(local_endpoint) == 10 * count
+    assert len(record["output_attempts"]) == count and len(local_endpoint) == 9 + count
     assert record["summary"]["outcome"] == expected
     assert task["private"] not in json.dumps(local_endpoint)
     assert task["private"] not in json.dumps(record)
-    assert record["summary"]["total_tokens"] == 50 * count
+    assert record["summary"]["total_tokens"] == 5 * (9 + count)
     assert {call["output_attempt"] for call in record["calls"]} == set(range(1, count + 1))
 
 
@@ -620,17 +622,32 @@ def test_pilot_grid_and_sample_guard():
     from pathlib import Path
 
     from las_mbpp.benchmarks import SIZES
+    from las_mbpp.cli.pilot import TRACKS
 
     script = Path(__file__).resolve().parents[1] / "scripts/run_pilot.sh"
     result = subprocess.run(["bash", script, "--dry-run", "--samples", "2"], capture_output=True, text=True, check=True)
     *lines, total = result.stdout.splitlines()
     assert len(lines) == len(set(lines)) == 96 and "192 submissions" in total
-    for dataset in SIZES:
+    assert set(TRACKS) == set(SIZES) - {"natural-plan-calendar", "natural-plan-trip"}
+    for dataset in TRACKS:
         cells = [line.split() for line in lines if line.split()[1] == dataset]
         assert [cell[0] for cell in cells[:2]] == ["original", "full-heterogeneous"]
         assert [cell[2] for cell in cells[2:]] == list(LOCAL_MODELS)
     for bad in ("0", "-1", "66"):
         assert subprocess.run(["bash", script, "--dry-run", "--samples", bad], capture_output=True, check=False).returncode == 2
+
+
+def test_sampled_pilot_preparation_uses_legacy_settings(tmp_path, monkeypatch):
+    from las_mbpp.cli import pilot
+
+    def freeze(root, samples, settings, saved):
+        assert settings["max_tokens"] == settings["las_max_tokens"] == 4096
+        assert settings["export_excel"]
+        return {"selection": {}, "blocked": {}}
+
+    monkeypatch.setattr(pilot, "freeze", freeze)
+    monkeypatch.setattr(pilot, "load_env_file", lambda *args: None)
+    assert pilot.pilot("prepare-only", tmp_path, 2) == 0
 
 
 def test_pilot_checks_assignments_votes_and_logs(tmp_path, monkeypatch, local_gate, local_endpoint, replies):
@@ -674,3 +691,16 @@ def test_pilot_checks_assignments_votes_and_logs(tmp_path, monkeypatch, local_ga
     (directory / "experiment.events.jsonl").write_text("")
     with pytest.raises(ValueError, match="Empty"):
         pilot.check_cell(directory, plan, arm, model, dataset)
+
+
+def test_matched_uncapped_and_distinct():
+    from las_mbpp.local_models import generation_options
+    from las_mbpp.matched import placement
+
+    models = list(LOCAL_MODELS)
+    assert generation_options(MODEL, MODEL, 0, None) == {"temperature": 0}
+    native = {"A": models[1], "B": models[1], "C": models[0]}
+    assert list(placement(native, "full-heterogeneous").values()) == [models[1], models[2], models[0]]
+    assert placement(native, "original") == native
+    with pytest.raises(ValueError):
+        placement(dict.fromkeys("ABCDEFG", MODEL), "full-heterogeneous")

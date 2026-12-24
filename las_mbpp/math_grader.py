@@ -14,7 +14,7 @@ from las_mbpp.releases import verify
 
 def expression(text):
     text = text.strip()
-    if not text or len(text) > 4000:
+    if not text or len(text) > 4000 or re.search(r"(?i)\b(or|answer|final|alternatively)\b", text):
         return None
     if text.startswith(r"\boxed{") and text.endswith("}"):
         text = text[7:-1].strip()

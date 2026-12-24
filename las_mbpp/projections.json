@@ -1,0 +1,34 @@
+{
+  "pilot": {
+    "mmlu": "ff8e87e8774e3bdc33e8989f527dd43a4bd346e4e3e68219b44bffc734dbd374",
+    "gsm8k": "6faf97e541cb71586b1109ef73a9b816d60a9fe7ad032198edf56f2498b6c649",
+    "math500": "ac95840895fac4fe3b1171e08dc4e9b362bb198f0c1b5fdc18d786ac7240b966",
+    "mbppplus": "b3a55786ba59487e946fbcc072ec96341aa219a727aa6408a01bbc363b6e820e",
+    "humanevalplus": "b3458a76ae6e4d5df890d55e1ed12ba4f3086d399d09dbfba28da0f5e93bcc9f",
+    "masbench-reasoning": "07ab37d24bb36d8de0c6eda3a90aaf222f99e3aa6af58b908e8368ae5ef28cd7",
+    "masbench-scheduling": "b3beb54dd0fd6d5b2a87996536cba7a7971fa76ee12059f5f4f8986fe144d962",
+    "natural-plan-calendar": "11328be7ae48c3297affa31f82b19139e91f048192dc0a62b37bc797d08005c0",
+    "natural-plan-trip": "9c37555f65f99112c6a869644ecc40a7c49d3b887aa6d8ae8cdc4d57dcf49fd2",
+    "natural-plan-meeting": "aca0674d19953966a1f0d09b231cd71f61255dcc561c70391647ae4a55974972",
+    "travelplanner-sole": "fff1050154e25f0f9687ceee4b452035597ed6244053364781b76af35c0286e3",
+    "medxpertqa-text": "d2170116f351971cd56f147ca70b4cab1f0450e0412f37d00035ab778ab5727e",
+    "hiddenbench-hidden": "cc157e7caa1771b2091ecda634e3306252ee8ee5a6aaeb260390f6c43dad1ccf",
+    "hiddenbench-full": "4221d31b1c120d311caf4da54a5e4a0905b3496b42a05cb1bc0282a8acdaeb73"
+  },
+  "study": {
+    "mmlu": "1c2f689ffaef51b57f99fedc17b5ab8caf1fc91d555290704cf2182b4c02d7c9",
+    "gsm8k": "05d6a487a54baf0396e52e910c6bf0293663ce120430a4e1b03cdbf107c96f1e",
+    "math500": "b977d0c9410e47c13514ddde3eea0be40679bdf62a34d59e7345893d8e72ec35",
+    "mbppplus": "df5c9b3956a6b8a88074ec709dd5009bf324c2bce6f29f28bf83d17682c2e6e1",
+    "humanevalplus": "1c8c66db02b43e3bdf1b07465e30d3104ff886d2e3937bd9d52891ead7a1d73e",
+    "masbench-reasoning": "7328b3ef5818a5a4d20d070ee199240b895f2b43746f42d0803260e305ae136d",
+    "masbench-scheduling": "1504027183171e9214610f2ddd3bb008b0e524292cd470a462694670132330b2",
+    "natural-plan-calendar": "7687551d91ad8c90e48d99c97a0814a82ff9a0284b364f1e96b9a128d567a768",
+    "natural-plan-trip": "956b2dcaebab263be1a7262e25ff168fe0d7fe7ee0a4d5e0904b27a7c1928901",
+    "natural-plan-meeting": "1a7b39c6a599c1ee6ce0cdacb5dc9c7c38c0d46c44f9d9d029e54bee38154273",
+    "travelplanner-sole": "c4b1a2e3c94263d57501ea2a0b843f4a2cc3db2223935d4da11645dab6d386ef",
+    "medxpertqa-text": "7ac489ec1c6311aacf5f78830567f4f712bab9dce7c080b6fbfc90ebd958b5bb",
+    "hiddenbench-hidden": "0b0db2eddf87f5041caee422794dfdea6221a293a2a4a3bf30a0c64a7a9c4794",
+    "hiddenbench-full": "fc3f08cee75a0e6f8745591596a58d536abb84a86708113d024ef0f12e27eb47"
+  }
+}

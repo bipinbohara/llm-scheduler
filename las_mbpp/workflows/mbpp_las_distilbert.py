@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import importlib.util
 import json
 import os
@@ -62,7 +63,6 @@ DEFAULT_GATE_WEIGHT_LOCAL_AGREEMENT = 0.07
 DEFAULT_GATE_WEIGHT_ADHERE = 0.06
 DEFAULT_GATE_WEIGHT_HISTORY = 0.02
 DEFAULT_GATE_THRESHOLD = 0.803
-DEFAULT_LAS_MAX_TOKENS = 4096
 DEFAULT_LAS_TEMPERATURE = 0.0
 
 TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z_0-9]*|\d+")
@@ -458,6 +458,11 @@ class DistilBertPassrateScorer:
                 return_tensors="pt",
             )
             input_tokens = int(enc["input_ids"].shape[1]) if "input_ids" in enc else _estimate_tokens(text)
+            # Fast tokenizers keep overflow encodings for truncated windows.
+            event("classifier_input", input_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                  effective_sha256=hashlib.sha256(enc["input_ids"].numpy().tobytes()).hexdigest(),
+                  input_width=input_tokens, window=self._max_length,
+                  truncated=bool(enc.encodings[0].overflowing) if enc.encodings else None)
             enc = {k: v.to(self._device) for k, v in enc.items()}
             logits = self._model(**enc).logits
             prob = float(torch.softmax(logits, dim=-1)[0, 1].detach().cpu().item())
@@ -597,8 +602,10 @@ def evaluate_gate_and_las(
     las_model: str,
     las_llm_api: str,
 ) -> GateEvaluation:
+    gate_started = _utc_now_iso()
     gate_t0 = time.perf_counter()
     dist_score, gate_input_tokens, dist_latency = scorer.score(code_text)
+    classifier_ended = _utc_now_iso()
     spec_score = compute_spec_adherence_score(
         row=row_snapshot,
         stage_name=stage_name,
@@ -623,6 +630,11 @@ def evaluate_gate_and_las(
     )
 
     gate_latency_sec = time.perf_counter() - gate_t0
+    # Persist completed non-chat work even if the following LAS call is interrupted.
+    event("gate_result", stage_index=stage_index, stage=stage_name, source_agent=agent_name,
+          started_at=gate_started, ended_at=classifier_ended, gate_elapsed_s=gate_latency_sec,
+          classifier_elapsed_s=dist_latency, classifier=dist_score, score=gate_score,
+          threshold=gate_config.threshold, gate_decision=gate_decision)
     gate_output_tokens = 0
     gate_total_tokens = int(gate_input_tokens + gate_output_tokens)
 
@@ -697,6 +709,9 @@ def evaluate_gate_and_las(
             las_parse_error = f"LAS API error on backend={las_llm_api}: {las_api_error}"
 
     event("router_decision", stage_index=stage_index, stage=stage_name, source_agent=agent_name,
+          preview_clipped=las_called and len(code_text.strip()) > 2000,
+          history_score=hist_score, agreement=local_score, adherence=spec_score, classifier=dist_score,
+          gate_elapsed_s=gate_latency_sec, classifier_elapsed_s=dist_latency,
           score=gate_score, threshold=gate_config.threshold, gate_decision=gate_decision,
           action=las_action or None, error=las_parse_error or las_api_error or None,
           call_id=las_response.get("_trace_call_id") if las_called else None)
@@ -1446,9 +1461,10 @@ def _append_testing_and_error_correction(
             stage_index=stage_index,
             stage_name="testing",
             agent_name="testing_stage",
-            model_name="local_python_tester",
+            model_name="public_format_checker" if "dataset" in task else "local_python_tester",
             system_prompt="",
-            input_prompt=f"Run official MBPP tests against code from {route_tag}.",
+            input_prompt=("Check public format." if "dataset" in task else
+                          f"Run official MBPP tests against code from {route_tag}."),
             output_text=testing_output,
             output_code=base_code,
             input_tokens=0,
@@ -1582,6 +1598,9 @@ def run_pipeline_for_task(
     stage_index = 0
     debate_agents = task.get("agents", ["A", "B", "C"])
     workers = task.get("debate_models") or dict.fromkeys(debate_agents, model)
+    if task.get("matched"):
+        # Consensus and revision follow the primary worker even in a homogeneous arm.
+        model = workers[debate_agents[0]]
     route_decision: Optional[RouteDecision] = None
 
     def _gate_one_row(
@@ -1595,12 +1614,12 @@ def run_pipeline_for_task(
     ) -> Optional[RouteDecision]:
         history_score = history_tracker.score(agent_name)
         gate_eval = evaluate_gate_and_las(
-            task=task,
+            task={k: v for k, v in task.items() if k != "facts"},
             stage_index=int(row["stage_index"]),
             stage_name=stage_name,
             agent_name=agent_name,
             code_text=code,
-            row_snapshot=row,
+            row_snapshot={k: v for k, v in row.items() if k not in ("agent_input", "system_prompt")},
             eval_result=eval_result,
             local_agreement_score=local_agreement_score,
             history_score=history_score,
@@ -1617,6 +1636,9 @@ def run_pipeline_for_task(
             las_llm_api=las_llm_api,
             las_model=las_model,
         )
+        event("history_update", agent=agent_name, stage=stage_name,
+              signal="public_format" if "dataset" in task else "native_tests",
+              passed=bool(eval_result.get("passed_all", False)))
         history_tracker.update(agent_name, bool(eval_result.get("passed_all", False)))
         return _maybe_build_route_decision(
             stage_name=stage_name,
@@ -2193,7 +2215,7 @@ def _run_task_pipeline_job(
     return rows, final_eval, code, traced.calls + traced_router.calls, time.perf_counter() - start, extra, trace
 
 
-def parse_args(argv=None) -> argparse.Namespace:
+def parse_args(argv=None, matched=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description=(
             "Run an MBPP multi-agent pipeline with online gate scoring + LAS routing "
@@ -2363,14 +2385,19 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=DEFAULT_GATE_THRESHOLD,
         help="Gate threshold for invoking LAS.",
     )
-    args = generation_args(ap, DEFAULT_MAX_TOKENS, argv)
+    args = generation_args(ap, DEFAULT_MAX_TOKENS, argv, matched)
     if args.model_assignment and (args.llm_api != "local" or args.dataset not in SIZES):
         ap.error("--model_assignment requires a benchmark and --llm_api local")
     return args
 
 
-def main(argv=None, *, snapshots=None) -> None:
-    args = parse_args(argv)
+def main(argv=None, matched=None, *, snapshots=None) -> None:
+    args = parse_args(argv, matched)
+    if matched:
+        from las_mbpp.matched import deployments
+        from las_mbpp.checkpoints import verified_gate
+        if not args.grade_only:
+            verified_gate(args.gate_checkpoint_path)
     raw_splits = args.splits or ("train,test" if args.dataset == "mbpp" else "test")
     splits = list(dict.fromkeys(s.strip() for s in raw_splits.split(",") if s.strip()))
     if not splits:
@@ -2386,7 +2413,7 @@ def main(argv=None, *, snapshots=None) -> None:
 
     las_llm_api = (args.las_llm_api or args.llm_api).strip().lower()
     las_model = (args.las_model or args.model).strip()
-    las_max_tokens = int(args.las_max_tokens if args.las_max_tokens is not None else args.max_tokens)
+    las_max_tokens = args.las_max_tokens if args.las_max_tokens is not None else args.max_tokens
     las_temperature = float(args.las_temperature if args.las_temperature is not None else args.temperature)
     las_anthropic_api_key = args.las_anthropic_api_key or anthropic_api_key
     las_anthropic_base_url = args.las_anthropic_base_url or anthropic_base_url
@@ -2396,6 +2423,11 @@ def main(argv=None, *, snapshots=None) -> None:
     secrets = [anthropic_api_key, ark_api_key, las_anthropic_api_key, las_ark_api_key]
     secrets.extend(url_secrets(anthropic_base_url, ark_base_url, las_anthropic_base_url, las_ark_base_url))
     registry = bindings() if "local" in (args.llm_api, las_llm_api) else None
+    if matched:
+        registry, manifest = deployments(registry)
+        if manifest != matched["deployments"]:
+            raise BindingError("Deployment changed since preflight")
+        secrets.extend(spec.key() for spec in registry.values())
     for backend, name in ((args.llm_api, args.model), (las_llm_api, las_model)):
         if backend == "local":
             binding = get_local_model(name, registry)
@@ -2476,7 +2508,14 @@ def main(argv=None, *, snapshots=None) -> None:
             "las_local_base_url": get_local_model(las_model, registry).endpoint() if las_llm_api == "local" else "",
         }
 
-        if args.model_assignment:
+        if matched:
+            if checkpoint["load_outcome"] != "strict_load_succeeded" or checkpoint["sha256"] != verified_gate(args.gate_checkpoint_path)["sha256"]:
+                raise ValueError("Unverified gate")
+            settings.update(matched=matched)
+            for k in ("anthropic_base_url", "ark_base_url", "las_anthropic_base_url", "las_ark_base_url",
+                      "max_tokens", "las_max_tokens", "local_base_url", "las_local_base_url"):
+                settings.pop(k, None)
+        elif args.model_assignment:
             # Each benchmark uses an ordered prefix of the same lettered roster.
             agents = max((t.get("agents", "ABC") for t in tasks), key=len)
             planned = dict.fromkeys(agents, args.model)
@@ -2498,21 +2537,24 @@ def main(argv=None, *, snapshots=None) -> None:
             for row in record["stages"]:
                 if row.get("gate_decision"):
                     history_tracker.update(row["agent_name"], row["is_correct"])
+        job = partial(
+            _run_task_pipeline_job, run=run, worker_factory=worker_factory, model=args.model,
+            router_factory=router_factory, las_model=las_model, las_llm_api=las_llm_api,
+            gate_scorer=gate_scorer, gate_config=gate_config, history_tracker=history_tracker,
+            eval_timeout_sec=args.eval_timeout_sec, tests_preview_limit=args.tests_preview_limit,
+            include_test_examples_in_previous_prompts=args.include_test_examples_in_previous_prompts,
+        )
         for split_tasks in tasks_by_split:
+            remaining = [task for task in split_tasks if not run.completed(task)]
+            if matched:
+                # Seal before the next task can mutate the gate history, including on interruption.
+                for task in remaining:
+                    run.save(task, *job(task=task))
+                continue
             with ThreadPoolExecutor(max_workers=max(1, args.task_concurrency)) as pool:
-                future_map = {
-                    pool.submit(
-                        _run_task_pipeline_job,
-                        run=run, task=task, worker_factory=worker_factory, model=args.model,
-                        router_factory=router_factory, las_model=las_model, las_llm_api=las_llm_api,
-                        gate_scorer=gate_scorer, gate_config=gate_config, history_tracker=history_tracker,
-                        eval_timeout_sec=args.eval_timeout_sec, tests_preview_limit=args.tests_preview_limit,
-                        include_test_examples_in_previous_prompts=args.include_test_examples_in_previous_prompts,
-                    ): task for task in split_tasks if not run.completed(task)
-                }
+                future_map = {pool.submit(job, task=task): task for task in remaining}
                 for future in as_completed(future_map):
-                    rows, final_eval, code, calls, elapsed, extra, trace = future.result()
-                    run.save(future_map[future], rows, final_eval, code, calls, elapsed, extra, trace)
+                    run.save(future_map[future], *future.result())
         run.grade_pending(tasks)
 
 

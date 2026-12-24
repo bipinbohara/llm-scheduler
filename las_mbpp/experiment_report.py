@@ -42,7 +42,11 @@ def call_metrics(calls):
             fields = send.get("attributes", {})
             # An SDK reply represents its last request only. Never apply that usage to a failed retry.
             fallback = call.get("provider_usage") if index == len(sends) - 1 else None
-            attempts.append(fields.get("provider_usage", fallback) or {})
+            usage = fields.get("provider_usage", fallback) or {}
+            if all(type(usage.get(k)) is int for k in ("input_tokens", "output_tokens")):
+                total = usage["input_tokens"] + usage["output_tokens"]
+                usage = {**usage, "total_tokens": total} if total == usage.get("total_tokens", total) else {}
+            attempts.append(usage)
     usage = {}
     for field in ("input_tokens", "output_tokens", "total_tokens"):
         counts = [attempt.get(field) for attempt in attempts]
@@ -179,6 +183,7 @@ def benchmark_metrics(records, planned):
 
     key = {"mmlu": "generated_choice_accuracy", "gsm8k": "exact_decimal_accuracy",
            "masbench-reasoning": "all_task_f1", "masbench-scheduling": "reference_slot_success",
+           "natural-plan-calendar": "released_slot_accuracy", "natural-plan-trip": "released_itinerary_accuracy",
            "natural-plan-meeting": "strict_valid_plan_rate", "medxpertqa-text": "answer_key_accuracy",
            "travelplanner-sole": "final_pass_rate", "mbpp-plus": "plus_pass_at_1",
            "humaneval-plus": "plus_pass_at_1"}.get(dataset)
@@ -218,6 +223,9 @@ def benchmark_metrics(records, planned):
         result.update(answered_f1=fmean(g["f1"] for g in valid) if valid else None, exact_match=mean("correct"))
     elif dataset == "masbench-scheduling":
         result.update(reference_match=mean("reference_slot_correct"), feasibility=mean("calendar_feasible"))
+    elif dataset in ("natural-plan-calendar", "natural-plan-trip"):
+        result["strict_valid_rate"] = mean("strict_valid")
+        result["exact_plan_match"] = mean("exact_plan_match")
     elif dataset == "natural-plan-meeting":
         result.update(released_count_match=mean("released_count_match"),
                       above_reference=sum(g["exceeds_reference"] for g in grades))

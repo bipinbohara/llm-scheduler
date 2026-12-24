@@ -19,10 +19,11 @@ from las_mbpp.releases import release
 from las_mbpp.scoring import feasible, number
 
 PLUS_NAMES = {"mbpp-plus": "mbpp", "humaneval-plus": "humaneval"}
-SELECTED_GRADES = {"math500", "natural-plan-meeting", "medxpertqa-text", "travelplanner-sole"}
+SELECTED_GRADES = {"math500", "natural-plan-meeting", "natural-plan-calendar", "natural-plan-trip", "medxpertqa-text", "travelplanner-sole"}
 SIZES = {
     "mbpp-plus": 378, "humaneval-plus": 164, "mmlu": 14042, "gsm8k": 1319, "math500": 500,
     "masbench-reasoning": 300, "masbench-scheduling": 200, "natural-plan-meeting": 1000,
+    "natural-plan-calendar": 1000, "natural-plan-trip": 1600,
     "travelplanner-sole": 1000, "medxpertqa-text": 2450, "hiddenbench-hidden": 65, "hiddenbench-full": 65,
 }
 DATASETS = ("mbpp", "humaneval", *SIZES)
@@ -74,14 +75,18 @@ def add_dataset_argument(parser):
     parser.add_argument("--probe", action="store_true", help="Check configured worker identities and exit.")
 
 
-def generation_args(parser, native_limit, argv=None):
+def generation_args(parser, native_limit, argv=None, matched=None):
     args = parser.parse_args(argv)
+    args.matched = matched
     if args.compare_profile and (not args.grade_only or not args.dataset.startswith("hiddenbench-")
                                  or args.vote_mode == "decision"):
         parser.error("--compare_profile needs --grade_only on HiddenBench with measured or strict votes")
     if args.grade_only and (not args.resume or args.probe or args.dataset not in SIZES):
         parser.error("--grade_only needs --resume with a benchmark dataset and cannot be combined with --probe")
-    if args.max_tokens is None:
+    if matched:
+        from las_mbpp.matched import check_child
+        check_child(args)
+    elif args.max_tokens is None:
         extended = (*PLUS_NAMES, "natural-plan-meeting", "travelplanner-sole", "medxpertqa-text")
         args.max_tokens = native_limit if args.dataset not in SIZES else (4096 if args.dataset in extended else 1024)
     return args
@@ -133,31 +138,46 @@ def mas_row(identifier, question, facts, answer, difficulty):
 
 
 def calendar_rows(root):
-    question = ("Find one common 20-minute meeting for five participants on Day 1 through Day 5. "
+    question = ("Find one common 20-minute meeting for five participants on any ONE day from Day 1 through Day 5. "
                 "Use 10-minute increments. Every participant is unavailable 00:00–08:00, "
                 "12:00–14:00, and 18:00–20:00 each day. Use the private calendars. "
-                "Workers may propose slots without reproducing their calendars. "
-                "Return only `Day N HH:MM-HH:MM`.")
+                "Workers propose possible starts from their own calendars. Choose a start supported by all five. "
+                "The final decision must be one slot, formatted as `Day N HH:MM-HH:MM`.")
 
     def minute(day, value):
         hour, minute = map(int, value.split(":"))
         return (day - 1) * 1440 + 60 * hour + minute
+
+    def available(busy):
+        occupied = {tick for a, b in busy for tick in range(a // 10, b // 10)}
+        return {t for t in range(720) if t % 144 < 143 and t not in occupied and t + 1 not in occupied}
 
     for count in range(2, 6):
         for folder in sorted((root / str(count)).iterdir(), key=lambda p: int(p.name)):
             facts, calendars = [], []
             for member in range(1, 6):
                 data = json.loads((folder / f"Member{member}_final_schedule.json").read_text())
-                busy, days = [], defaultdict(list)
+                busy = []
                 for activity in data["activities"]:
-                    day, duration = activity["date"], activity["duration"]
-                    days[day].append(duration)
-                    busy.append([minute(day, value) for value in duration.split("-")])
+                    day = activity["date"]
+                    start, end = [minute(day, value) for value in activity["duration"].split("-")]
+                    if end == (day - 1) * 1440:
+                        end += 1440
+                    if not (1 <= day <= 5 and start < end <= day * 1440 and start % 10 == end % 10 == 0):
+                        raise ValueError("Invalid calendar interval")
+                    busy.append([start, end])
                 calendars.append(busy)
-                facts.append("\n".join(f"Day {d} busy intervals: {', '.join(days[d]) or 'none'}" for d in range(1, 6)))
+                starts = sorted(available(busy))
+                lines = []
+                for d in range(5):
+                    slots = [f"{t % 144 // 6:02}:{t % 6 * 10:02}" for t in starts if t // 144 == d]
+                    lines.append(f"Day {d + 1} possible starts: {', '.join(slots) or 'none'}")
+                facts.append("\n".join(lines))
             meetings = json.loads((folder / "task_plans").read_text())["meeting"]["solutions"]
             solutions = [[s["start_time"], s["end_time"]] for s in meetings]
-            if not solutions or any(b != a + 2 or not feasible(a * 10, calendars) for a, b in solutions):
+            expected = set.intersection(*map(available, calendars))
+            if (not solutions or sorted(solutions) != [[a, a + 2] for a in sorted(expected)]
+                    or not all(feasible(a * 10, calendars) for a in expected)):
                 raise ValueError("Inconsistent MASBench reference slot")
             yield mas_row(f"{count}/{folder.name}", question, facts, dict(calendars=calendars, solutions=solutions),
                           "complex" if count < 4 else "simple")
@@ -179,7 +199,12 @@ def travel_rows(root):
                       + json.dumps(json.loads(line), ensure_ascii=False)
                       + "\nSubmit only a JSON array with one object per trip day. Each object has the keys "
                       + ", ".join(planning.FIELDS)
-                      + '. Start days at 1. Use "-" for an inapplicable activity and include each city with its activity name.')
+                      + ". Use integer days starting at 1 and strings for the other fields. Return to the origin on the last day. "
+                      'On travel days use "from ORIGIN to DESTINATION" for current_city and include that route in '
+                      'transportation, e.g. "Flight Number: ID, from ORIGIN to DESTINATION, Departure Time: HH:MM, '
+                      'Arrival Time: HH:MM". Otherwise use just the city. Copy exact names from the reference in '
+                      '"NAME, CITY" format. Separate attractions with semicolons. Do not repeat restaurants or '
+                      'attractions. Include lodging for every night. Use "-" only for inapplicable fields.')
             yield task_row(f"travelplanner:test:{i}", prompt, query, days=query["days"], checker=str(root))
 
 
@@ -210,12 +235,13 @@ def project(dataset, root):
                            options=options, facts=facts, scenario_family_id=row.get("scenario_family_id"))
     elif dataset == "travelplanner-sole":
         yield from travel_rows(root)
-    elif dataset == "natural-plan-meeting":
-        for key, row in json.loads((root / "meeting.json").read_text()).items():
-            prompt = (row["prompt_0shot"] + "\nSubmit one plan using these exact step forms, with times like 9:07AM."
-                      "\nYou start at LOCATION at TIME.\nYou travel to LOCATION in N minutes and arrive at TIME."
-                      "\nYou wait until TIME.\nYou meet NAME for N minutes from TIME to TIME.")
-            yield task_row(key, prompt, {k: row[k] for k in ("constraints", "dist_matrix", "golden_plan", "num_people")})
+    elif dataset.startswith("natural-plan-"):
+        name = dataset.split("-")[-1]
+        for key, row in json.loads((root / f"{name}.json").read_text()).items():
+            private = {k: v for k, v in row.items() if not k.startswith(("prompt_", "pred_"))}
+            if name == "trip":
+                private["flight_rules"] = row["prompt_0shot"].partition("direct flights:")[2].split("\n\n")[0]
+            yield task_row(key, row["prompt_5shot"], private)
     elif dataset == "mmlu":
         from pyarrow.parquet import read_table
 
@@ -242,7 +268,7 @@ def project(dataset, root):
                 elif dataset == "medxpertqa-text":
                     if not row["question"].strip() or row["label"] not in row["options"]:
                         raise ValueError("Invalid MedXpertQA question or answer key")
-                    prompt = f"{row['question']}\nChoices:\n{options_text(row['options'])}\nSubmit only the final choice label."
+                    prompt = row["question"].strip() + "\nSubmit only the final choice label."
                     yield task_row(row["id"], prompt, {k: row.get(k) for k in ("label", "question_type", "medical_task")},
                                    options=row["options"])
 
@@ -287,9 +313,11 @@ def load_tasks(dataset, split, *, limit, task_ids, native_loader, balanced=False
             raise ValueError("Wrong MASBench difficulty counts")
         if split != "test":
             tasks = [t for t in tasks if t["difficulty"] == split]
-    if dataset == "mmlu" and (balanced or limit and limit <= 1425):
+    if dataset == "mmlu" and task_ids is None and (balanced or limit and limit <= 1425):
         tasks = balanced_mmlu(tasks)
     if task_ids is not None:
+        if dataset.startswith("hiddenbench-") and any(type(k) is not int for k in task_ids):
+            raise ValueError("Expected integer HiddenBench IDs")
         if any(type(k) not in (str, int) for k in task_ids):
             raise ValueError("Invalid task ID type")
         if limit:
@@ -309,7 +337,7 @@ def load_tasks(dataset, split, *, limit, task_ids, native_loader, balanced=False
     if dataset == "math500" and math_grader == "prm800k":
         checker = str(release("prm800k")[0])
     for task in tasks:
-        task.update(dataset=dataset, split=split, release_hash=digest)
+        task.update(dataset=dataset, split=split, release_hash=digest, source_id=task["benchmark_id"])
         if "facts" in task:
             task["agents"] = list(ascii_uppercase[:len(task["facts"])])
         if dataset.startswith("hiddenbench"):

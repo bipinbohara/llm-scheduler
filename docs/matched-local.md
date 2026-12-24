@@ -1,0 +1,120 @@
+# Matched local LAS
+
+Use `python -m las_mbpp.cli.matrix` for the `las-text-only-v1.2-three-v1` comparison. The legacy MBPP YAML and direct demo CLIs still support their own budgets, test feedback and diagnostic gates. They do not identify a matched run.
+
+`scripts/run_pilot.sh` retains the separate 12-track sampled pilot, its workbook checks and its legacy 4,096-token defaults. The matched CLI uses 14 tracks, requires the frozen selections, sends uncapped chat requests and has no workbook dependency. Both use the native debate assignments and share identical gate snapshots across cells within a run.
+
+## Setup
+
+Use Python 3.12 and a prepared copy of the pinned releases, including the two PRM800K files. The following commands assume the directory layout used during development. Point the two paths to equivalent read-only copies on another host.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[local,gate,math,evalplus,dev]'
+export R="$PWD/../feature-requirements/Unified-SOTA/Requirements"
+export BENCHMARK_DATA_ROOT="$PWD/../feature-requirements/Unified-SOTA/Audit/cache/las"
+export LAS_REQUIREMENTS="$R" LAS_OFFLINE=1 HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+export LAS_LOCAL_ONLY=1 LAS_WORKER_MODE=local LAS_WORKER_ATTEMPTS=3 LAS_WORKER_TIMEOUT=300
+export GATE="$PWD/artifacts/gate/best_model_state.pt"
+umask 077
+```
+
+Provide the full gate payload separately if the checkout has only the pointer. Set `GATE` to that file. Its required length is 267,862,925 bytes and SHA-256 is `048d96c3f550deae2f3b1ce2a65fa9129de361ac16ab8877eb8ac6fef6c4024d`. Cache the tokenizer and two-label base model for `distilbert-base-uncased` before offline use. Preflight checks the digest, strict load, forward pass and native threshold decision. It uses a local fixture if the gate requests a scheduler decision. Training overlap and transfer to each non-code track remain unknown.
+
+Use the native Docker daemon on `/var/run/docker.sock`. On an authorized setup host with the required images and packages available, prepare the isolated grader once. The native build can download dependencies. Omit this setup step when the pinned image is already prepared and set `LAS_EVALPLUS_IMAGE` to its immutable local image ID. Offline checks never build or pull.
+
+```bash
+export LAS_EVALPLUS_IMAGE="$(env -u LAS_OFFLINE python -c 'from las_mbpp.evaluation import probe_grader; probe_grader(); print(probe_grader(True))')"
+python -m pytest -q
+```
+
+For local deployment supply the six environment prefixes in `las_mbpp/local_models.py` with suffix `_BASE_URL` and optional `_API_KEY`. Alternatively set `LAS_WORKERS` to a protected JSON file mapping six unique aliases to objects with `model` (the exact full ID), `base_url` (private IP literal including the API prefix), and optionally `api_key_env`, `revision`, `template_sha256`, `precision`, `context` and `enforced_limit`. Never put keys in URLs. The deployment ID hashes the endpoint, model and declared metadata. Model echo checks cannot authenticate a server's weights.
+
+## Offline preparation
+
+```bash
+out=$(mktemp -d)
+python -m las_mbpp.cli.matrix plan --requirements "$R" --cohort pilot > "$out/pilot-plan.json"
+python -m las_mbpp.cli.matrix plan --requirements "$R" --cohort study > "$out/study-plan.json"
+python -m las_mbpp.cli.matrix preflight --requirements "$R" --gate "$GATE" --cohort pilot > "$out/pilot-check.json"
+python -m las_mbpp.cli.matrix preflight --requirements "$R" --gate "$GATE" --cohort study > "$out/study-check.json"
+```
+
+Preflight exits 1 with a JSON report when cells are blocked. It constructs the native CLI, loads the selected release once per track, checks synthetic graders, and runs local gate checks. There are no endpoint probes in this step. The 112 cells have 224 pilot or 39,072 study keys. Study support here covers preparation only. The five exposed study IDs remain primary. Paired sensitivity excludes Meeting 2 and 4, Trip 0 and 1 and TravelPlanner test 1, giving 4,879 per condition at complete coverage.
+
+The contract and the two selection files are externally pinned. `las_mbpp/projections.json` is an additional local regression fixture derived from verified native bytes for both ordered maps. It binds the typed source and native IDs, split, release hash, exact public text, ordered options, owner observations, entry point, roster and protected reference digest. The five supplied normalized prompt hashes and study quotas are verified separately. Native source file pins and cross-project asset-manifest digests use different encodings. Never rebuild these checks by resampling. Inspect differences against the original release before versioning a change.
+
+## Only after separate live authorization
+
+The following pilot command probes each local deployment, then dispatches the frozen two IDs per track and condition. It creates a unique protected UTC campaign directory. A track-specific setup failure excludes only the blocked cells and produces a partial campaign. A common gate or pool failure blocks the whole pilot. Do not run this command during offline development.
+
+```bash
+mkdir -p results
+pilot_root=$(mktemp -d "$PWD/results/las-pilot.XXXXXXXX")
+python -m las_mbpp.cli.matrix pilot --authorize-local --requirements "$R" --gate "$GATE" --root "$pilot_root"
+campaign=$(find "$pilot_root" -mindepth 1 -maxdepth 1 -type d -print -quit)
+```
+
+After interruption, use the original campaign path and settings. Resume repeats setup probes and can send new requests. Completed tasks are skipped. The writer repairs torn journal tails and retains the discarded bytes. A request reservation without a definitive result is quarantined. Investigate its work ID against the deployment before any further dispatch. There is no automatic resend or operator override for unresolved remote work.
+
+```bash
+python -m las_mbpp.cli.matrix resume --authorize-local --requirements "$R" --gate "$GATE" --campaign "$campaign"
+```
+
+Regrade and rebuild locally without inference. Replay preserves previous versions by digest. Supply the original pinned assets and data root. Changed public validation or gate inputs require fresh evidence. A changed score alone can use replay.
+
+```bash
+python -m las_mbpp.cli.matrix regrade --campaign "$campaign"
+python -m las_mbpp.cli.matrix aggregate --campaign "$campaign"
+```
+
+## Scope and timing
+
+* The subset seed 412907 and reference selection seed 20260906 are provenance only. The default comparison block is 1234, the operating point is `native`, order follows the frozen arrays, generation is provider-managed, and routing uses evaluation mode and accumulated history. Use `--seed` and `--operating-point` consistently across plan, preflight and execution.
+* Original uses the native `openai/gpt-oss-20b` worker for each slot. Full-heterogeneous preserves first distinct choices and fills duplicates in catalog order. Homogeneous 0–5 bind exactly the six contract IDs in order. Consensus, reflection, verification and correction use slot A. LAS always uses `openai/gpt-oss-120b`. Temperature is 0.7 for workers, 1 for ballots and 0 for LAS. A full roster is planned, then native stopping determines participation. Hidden pre-votes precede the graph. Missing mandatory post-voters fail the strict rule.
+* The original gate weights, 512-token classifier window, threshold 0.803, 2,000-character LAS preview and native actions remain in place. Code Plus tracks use public syntax and entry point signals in place of executed tests in the graph. This affects history, agreement inputs, consensus fallback and feedback. Other matched tracks validate the complete submission without the legacy short last-line fallback. Use fresh evidence for this variant. The classifier and scheduler see public artifacts. The grader alone receives private tests after sealing.
+* One task runs at a time. Final debate retains native parallelism. Client read timeout and answer acceptance cutoff are 300 seconds per send with no extra grace. The response is consumed before acceptance, so a streaming or delayed body can finish later and still contribute usage. This is not a hard wall-clock cancellation. MASRouter uses 120-second reads except 300 for Scheduling. EvoRouter uses a 300-second deadline and 30-second drain. No cross-client latency or reliability ranking follows.
+* Only three sends per eligible operation. The two additional public-format attempts have distinct call IDs. A failed transport never triggers a format retry. Native LAS testing and correction remain algorithm steps. Unknown server work, conflicting counters and absent prices prevent completeness claims.
+
+## Native records and reference mapping
+
+Keep the whole campaign protected, including logs, snapshots, raw bodies, prompts, predictions and grades. Each cell is under `las/<track>/<condition>`. Rebuild `analysis/` from the native journals. The aggregate never reads credentials, calls the models or sums a wrapper and its children.
+
+| Grain | Native evidence and join | Offline view |
+|---|---|---|
+| Campaign and cell | `campaign.json`, `run_config.json.settings.matched`, native summary metadata and checkpoint, joined by experiment ID and run ID | `analysis/summary.json` and `summary.csv` report each track and condition separately |
+| Task attempt | `experiment.events.jsonl` event `task_started`, `task_attempt`, `previous_attempt_id`, `evaluation_index`, then the selected `experiment.tasks.jsonl` row | `tasks.jsonl` carries typed `source_id`, admission, terminal status, roster, timing, pair key and selected attempt |
+| Actor and classifier | `llm_call_started.call.execution_id` joins node span ID. `gate_result` joins `router_decision` by span ID. `history_update`, `transition`, `skipped_slot`, `peer_message` and `finalization` describe the decisions | `actors.jsonl` and separate `classifier.jsonl` |
+| Generation and send | `llm_call.call.call_id`, then `work_reserved` and `http_result` joined by `work_id`. Wrapper spans record headers. `send_seconds` includes the body or failure | `requests.jsonl` and `rollups.jsonl` grouped from distinct sends |
+| Submission and grade | `experiment.tasks.jsonl.output_attempts[-1]` with `prediction`, `votes`, producer call and artifact hash. `experiment.grades.jsonl.score` contains private components and parsed prediction, or use the linked version in `experiment.replay.json.grades[]` | `tasks.jsonl` links protected predictions, components and references and records primary score and grading time |
+
+The pair key uses release revision, track, typed source ID, resolved condition, seed block and operating point. MASRouter-v2's untrained pilot calls Original `heterogeneous` and reserves a distinct FinalRefer in its fully heterogeneous arm. Trained EvoRouter uses `heterogeneous` for distinct placement and keeps its coordinator outside that intervention. Match slot and controller scope before comparing. A different history or topology is a whole-system contrast.
+
+| Source | Physical ID | Input | Raw output | Raw total |
+|---|---|---|---|---|
+| LAS `experiment.events.jsonl`, `event=http_result` | `work_id` | `raw_usage.prompt_tokens` | `raw_usage.completion_tokens` | `raw_usage.total_tokens` |
+| [MASRouter-v2 study/requests.jsonl](https://github.com/bipinbohara/masrouter-v2/blob/cff057da2336d9e45e065ec65e1c6629707a6e4b/MAR/Experiment/study.py) | `work_id` from `attempt_id` | `usage.prompt_tokens` | `usage.completion_tokens` | `usage.total_tokens` |
+| [EvoRouter metering/invocations.jsonl](https://github.com/bipinbohara/evorouter/blob/4aa99973e411fcd3619ab5f8f7c81260346335af/evorouter/metering.py) | `work_id` | `input_tokens` | `output_tokens` | `total_tokens` |
+| Canonical `analysis/requests.jsonl` | `work_id` | `input_tokens` | `raw_output_tokens` | `raw_total_tokens` |
+
+MASRouter `study/tasks.jsonl` is the task join. EvoRouter `metering/task-usage.jsonl` and `agent-usage.jsonl` provide task and agent aggregates. Do not add those aggregates to invocation usage. Preserve missing sends, including the two unmetered reference attempts. LAS retains full parsed response bodies in protected events and its normalized native triple under `provider_usage`.
+
+A redacted example follows. Each line represents the same send in a different schema.
+
+```jsonl
+{"work_id":"w1","raw_usage":{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130}}
+{"work_id":"w1","usage":{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130}}
+{"work_id":"w1","input_tokens":100,"output_tokens":30,"total_tokens":130}
+{"work_id":"w1","input_tokens":100,"raw_output_tokens":30,"raw_total_tokens":130}
+```
+
+With an additional unmetered send the known total is 130, coverage is 1/2 and complete total is null. Reasoning already included in output stays there. A provider total without both components is preserved with incomplete triple coverage. No classifier tokens are included.
+
+## Offline valuation
+
+For a user-supplied linear tariff, pass `--rates /absolute/path/rates.json` to aggregate. Supply `version`, `unit`, `classifier_per_second` and a `models` map keyed by exact served ID with `deployment_id`, `per_input_token` and `per_raw_output_token` per model. The report binds the file contents by digest. Missing measurements or prices leave the affected cost unknown. Each work record includes the unit and any missing-cost reason.
+
+An optional `shared_charges` array in the same file assigns exclusive batch charges. Each entry has a unique `charge_id`, a single `deployment_id`, a nonnegative `amount` and a `shares` object mapping recorded chat work IDs to fractions totaling one. These charges replace individual token fees for the listed sends. Unknown work, deployment mismatches, duplicate charges and overlapping assignments fail aggregation. Chat rollups and classifier work remain separate. Task and campaign costs include both. Other valuation formulas and GPU attribution need separate evidence.
+
+To predeclare inclusive Hidden limits, pass the same `--hidden-limits /absolute/path/limits.json` on pilot and resume with `seconds`, `cost`, `unit` and `version`. Incomplete latency, valuation or grades withhold constrained accuracy.

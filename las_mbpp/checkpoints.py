@@ -23,3 +23,14 @@ def checkpoint_identity(path: Path | None, seed: int) -> dict:
         "condition": "trained_gate", "path": str(path.resolve()), "sha256": digest.hexdigest(),
         "bytes": size,
     }
+
+
+GATE_SIZE = 267_862_925
+GATE_SHA256 = "048d96c3f550deae2f3b1ce2a65fa9129de361ac16ab8877eb8ac6fef6c4024d"
+
+
+def verified_gate(path):
+    identity = checkpoint_identity(path, 0)
+    if (identity.get("bytes"), identity.get("sha256")) != (GATE_SIZE, GATE_SHA256):
+        raise ValueError("Matched LAS requires the pinned trained state dict")
+    return identity

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from las_mbpp.telemetry import HTTP_HOOKS, event, observe_http_result
+from las_mbpp.telemetry import CALL, HTTP_HOOKS, event, now, observe_http_result
 
 
 class BindingError(ValueError):
@@ -38,6 +38,15 @@ class LocalModel:
     base_url: str = ""
     api_key_env: str | None = None
     mode: str = "local"
+    revision: str | None = None
+    template_sha256: str | None = None
+    precision: str | None = None
+    context: int | None = None
+    enforced_limit: int | None = None
+
+    @property
+    def metadata(self):
+        return {k: getattr(self, k) for k in ("revision", "template_sha256", "precision", "context", "enforced_limit")}
 
     def endpoint(self) -> str:
         url = self.base_url or os.getenv(f"{self.env_prefix}_BASE_URL", "")
@@ -101,15 +110,22 @@ def bindings():
         raise BindingError("LAS_WORKERS must contain a nonempty object")
     registry = {}
     for name, item in entries.items():
-        if not isinstance(item, dict) or set(item) - {"base_url", "model", "api_key_env"}:
+        metadata = set(LocalModel(None, "").metadata)
+        if not isinstance(item, dict) or set(item) - metadata - {"base_url", "model", "api_key_env"}:
             raise BindingError("Invalid binding fields")
         served, url, key = item.get("model", name), item.get("base_url"), item.get("api_key_env")
         if (not all(isinstance(x, str) and x.strip() == x and x for x in (name, served, url))
                 or name.casefold() in registry
                 or key is not None and (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_]\w*", key))):
             raise BindingError("Invalid or ambiguous worker binding")
+        for k in metadata.intersection(item):
+            if k in ("context", "enforced_limit"):
+                if type(item[k]) is not int or item[k] <= 0:
+                    raise BindingError("Invalid deployment limit")
+            elif not isinstance(item[k], str):
+                raise BindingError("Invalid deployment metadata")
         spec = LocalModel(LOCAL_MODELS[served].tier if served in LOCAL_MODELS else None,
-                          served, base_url=url, api_key_env=key, mode=mode)
+                          served, base_url=url, api_key_env=key, mode=mode, **{k: item[k] for k in metadata.intersection(item)})
         spec.endpoint()
         spec.key()
         registry[name.casefold()] = spec
@@ -160,14 +176,15 @@ def positive_int(value: str) -> int:
 
 
 def generation_options(name, served, temperature, limit, *, baseline=False):
+    options = {"temperature": temperature}
+    if limit is not None:
+        options["max_tokens"] = limit
     if baseline:
-        options = {"temperature": temperature, "max_tokens": limit}
         if served.lower().startswith("qwen"):
             options["enable_thinking"] = False
         return options
     if served.startswith(("gpt-5", "o1", "o3", "o4")):
-        return {"max_completion_tokens": limit}
-    options = {"temperature": temperature, "max_tokens": limit}
+        return {} if limit is None else {"max_completion_tokens": limit}
     key = served.lower()
     if "deepseek" in key and re.sub(r"-(?:no)?thinking$", "", name.lower()) == key:
         key = name.lower()
@@ -207,9 +224,19 @@ def reply_text(message, final_only=False):
     return "", None
 
 
+def conflicting_aliases(counts):
+    for first, second in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")):
+        a, b = counts.get(first), counts.get(second)
+        if a is not None and b is not None and (type(a) is not type(b) or a != b):
+            return True
+    return False
+
+
 def reported_usage(counts):
     usage = {}
     if isinstance(counts, dict):
+        if conflicting_aliases(counts):
+            return {}
         for field, alias in (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens"),
                              ("total_tokens", "total_tokens")):
             value = counts.get(alias)
@@ -218,12 +245,38 @@ def reported_usage(counts):
             if type(value) is int and value >= 0:
                 usage[field] = value
     if "input_tokens" in usage and "output_tokens" in usage:
-        usage.setdefault("total_tokens", usage["input_tokens"] + usage["output_tokens"])
+        actual = usage["input_tokens"] + usage["output_tokens"]
+        if usage.setdefault("total_tokens", actual) != actual:
+            return {}  # Conflicting native counters remain quarantined on http_result.raw_usage.
     return usage
 
 
+def inspect_wire(request, expected, uncapped):
+    body = json.loads(request.content, object_pairs_hook=unique_object)
+    if body.get("model") != expected:
+        raise BindingError("Wire model differs from assigned deployment")
+
+    def caps(value):
+        if isinstance(value, dict):
+            for name, item in value.items():
+                key = re.sub("[^a-z]", "", name.lower())
+                if ("budget" in key or "limit" in key or key in {"numpredict", "maxtok", "maxlen"}
+                        or "max" in key and any(part in key for part in ("token", "length", "output", "completion"))):
+                    yield name
+                yield from caps(item)
+        if isinstance(value, list):
+            for item in value:
+                yield from caps(item)
+
+    found = list(caps(body))
+    if uncapped and found:
+        raise BindingError("Unexpected generation ceiling on serialized request")
+    return dict(requested_model=expected, cap_flags=found, wire_sha256=hashlib.sha256(request.content).hexdigest(),
+                input_sha256=hashlib.sha256(json.dumps(body["messages"], sort_keys=True).encode()).hexdigest())
+
+
 class LocalChatClient:
-    def __init__(self, *, max_tokens: int, temperature: float, registry=None, baseline=False) -> None:
+    def __init__(self, *, max_tokens: int | None, temperature: float, registry=None, baseline=False) -> None:
         try:
             import httpx
         except ImportError as exc:
@@ -231,7 +284,7 @@ class LocalChatClient:
         self.httpx = httpx
         self.baseline = baseline
         self.registry = bindings() if registry is None else registry
-        self.max_tokens = positive_int(max_tokens)
+        self.max_tokens = None if max_tokens is None else positive_int(max_tokens)
         if not math.isfinite(temperature) or temperature < 0:
             raise BindingError("Expected a finite, nonnegative temperature")
         self.temperature = temperature
@@ -242,6 +295,13 @@ class LocalChatClient:
 
     def call(self, *, system_prompt: str, user_prompt: str, model: str, ballot=None, response_format=None) -> dict:
         spec = get_local_model(model, self.registry)
+        context = CALL.get()
+        uncapped = self.max_tokens is None or bool(context and context[0].run.settings.get("matched"))
+        if uncapped and self.max_tokens is not None:
+            raise BindingError("Changed matched token policy")
+        call = context[1] if context else {}
+        if uncapped and (spec.mode != "local" or spec.served != call.get("assigned_model", model)):
+            raise BindingError("Matched placement mismatch")
         url = f"{spec.endpoint()}/chat/completions"
         # The transport and the policy parser must agree on the origin before sending credentials.
         expected = urlsplit(url)
@@ -265,60 +325,101 @@ class LocalChatClient:
         if response_format is not None:
             options["response_format"] = response_format
         request = {"model": spec.served, "messages": messages, **options}
-        event("worker_request", served_model=spec.served, parameters=options, message_count=len(messages),
+        event("worker_request", requested_model=spec.served, parameters=options, message_count=len(messages),
               messages_sha256=hashlib.sha256(json.dumps(messages, sort_keys=True, ensure_ascii=False).encode()).hexdigest())
         start = time.perf_counter()
         text, channel, finish, category = "", None, None, None
         payload, waits, usage = {}, [], {}
+        previous = call.get("prior_work", [])
+        if len(previous) >= self.attempts:
+            raise BindingError("Transport attempts exhausted")
+        expected_body = previous[-1]["wire_sha256"] if previous else None
+
+        def wire_check(req):
+            nonlocal expected_body
+            if req.url != actual:
+                raise BindingError("Worker URL changed at dispatch")
+            wire = inspect_wire(req, spec.served, uncapped)
+            if expected_body and wire["wire_sha256"] != expected_body:
+                raise BindingError("Request changed on transport retry")
+            expected_body = wire["wire_sha256"]
+            req.extensions["las_work"] = dict(**wire, ordinal=attempt, retry_wait_s=waits[-1] if waits else 0,
+                                              timeout_s=self.timeout, remaining=self.attempts-attempt,
+                                              started_at=now(), start_monotonic=time.perf_counter())
+
+        hooks = {**HTTP_HOOKS, "request": [wire_check, *HTTP_HOOKS["request"]]}
         with self.httpx.Client(timeout=self.httpx.Timeout(self.timeout, connect=min(10, self.timeout)),
-                               trust_env=False, follow_redirects=False, event_hooks=HTTP_HOOKS) as client:
-            for attempt in range(1, self.attempts + 1):
-                status, usage, payload = None, {}, {}
+                               trust_env=False, follow_redirects=False, event_hooks=hooks) as client:
+            for attempt in range(len(previous)+1, self.attempts+1):
+                response = None
+                status, usage, payload, raw_usage = None, {}, {}, {}
+                text, channel, finish = "", None, None
+                retryable = False
+                category = "interrupted"
                 sent = time.perf_counter()
                 try:
                     response = client.post(url, json=request, headers=headers)
                     status = response.status_code
                     response.raise_for_status()
                     payload = response.json()
-                    usage = reported_usage(payload.get("usage"))
+                    raw_usage = payload.get("usage") or {}
+                    usage = reported_usage(raw_usage)
                     if payload.get("model") != spec.served:
                         raise BindingError(f"Missing or mismatched response model for {model}",
                                            reported_model=payload.get("model"), http_status=status,
-                                           served_model=spec.served, provider_usage=usage, retry_waits=waits)
+                                           served_model=payload.get("model"), provider_usage=usage, retry_waits=waits)
                     choice = payload["choices"][0]
                     finish = choice.get("finish_reason")
                     if finish is not None and not isinstance(finish, str):
                         finish = None
                         raise ValueError("Invalid finish reason")
-                    text, channel = reply_text(choice["message"], self.baseline or ballot is not None)
-                    if finish == "content_filter":
+                    text, channel = reply_text(choice["message"], uncapped or self.baseline or ballot is not None)
+                    category = None
+                    if uncapped and time.perf_counter() - sent > self.timeout:
+                        category = "timeout"
+                        text = ""
+                    elif finish == "content_filter":
                         category = "content_filter"
                         text = ""
                     elif not text and ballot is None:
                         _, channel = reply_text(choice["message"])
                         category = "reasoning_only" if channel in ("reasoning", "reasoning_content") else "empty_response"
-                    else:
-                        category = None
                     break
                 except BindingError:
+                    category = "model_binding"
                     raise
                 except self.httpx.HTTPStatusError:
                     try:
-                        usage = reported_usage(response.json().get("usage"))
+                        payload = response.json()
+                        raw_usage = payload.get("usage") or {}
+                        usage = reported_usage(raw_usage)
                     except (ValueError, AttributeError):
                         pass
                     category = "http_error"
-                    if status in {400, 413, 422} and "context" in response.text.lower():
+                    if re.search(r"context[_ ](length|limit|window|overflow)|maximum context|too many tokens",
+                                 response.text.lower()) and status >= 400:
                         category = "context_limit"
-                    if status not in {408, 429, 500, 502, 503, 504}:
-                        break
+                    retryable = category == "http_error" and status in {408, 409, 429, 500, 502, 503, 504}
                 except self.httpx.RequestError as exc:
                     category = "timeout" if isinstance(exc, self.httpx.TimeoutException) else "transport_error"
+                    retryable = isinstance(exc, (self.httpx.NetworkError, self.httpx.TimeoutException,
+                                                 self.httpx.RemoteProtocolError))
                 except (KeyError, IndexError, TypeError, ValueError, AttributeError):
                     category = "malformed_response"
                     break
                 finally:
-                    observe_http_result(sent, usage)
+                    echo = payload.get("model") if isinstance(payload, dict) else None
+                    raw = raw_usage if isinstance(raw_usage, dict) else {}
+                    observe_http_result(sent, usage, raw_usage={k: raw[k] for k in
+                                        ("prompt_tokens", "completion_tokens", "total_tokens", "input_tokens",
+                                         "output_tokens") if k in raw}, served_model=echo, finish_reason=finish,
+                                        channel=channel, error_class=category, retryable=retryable,
+                                        truncated=finish in {"length", "max_tokens", "max_output_tokens"},
+                                        status="ok" if category is None else "error",
+                                        response_body=response.text if uncapped and response is not None else None,
+                                        late=bool(uncapped and time.perf_counter() - sent > self.timeout))
+                if not retryable:
+                    break
                 if attempt < self.attempts:
                     before = time.perf_counter()
                     time.sleep(2 ** (attempt - 1))
@@ -333,11 +434,11 @@ class LocalChatClient:
             "reasoning_only": channel in ("reasoning", "reasoning_content"), "channel": channel,
             "failure_category": category, "reported_model": payload.get("model") if isinstance(payload, dict) else None,
             "response_id": payload.get("id") if isinstance(payload, dict) else None,
-            "served_model": spec.served, "parameters": options, "message_count": len(messages),
+            "served_model": payload.get("model") if isinstance(payload, dict) else None, "parameters": options, "message_count": len(messages),
         }
 
     def probe(self, model):
-        probe = LocalChatClient(max_tokens=512, temperature=0, registry=self.registry, baseline=self.baseline)
+        probe = LocalChatClient(max_tokens=None if self.max_tokens is None else 512, temperature=0, registry=self.registry, baseline=self.baseline)
         probe.timeout, probe.attempts = 30, 1
         result = probe.call(system_prompt="", user_prompt="Reply with the word OK.", model=model)
         if not result["ok"] or result["finish_reason"] == "length" or result["channel"] != "content":
