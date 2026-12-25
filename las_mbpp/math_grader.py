@@ -9,10 +9,11 @@ from importlib.metadata import version
 from pathlib import Path
 from types import ModuleType
 
+from las_mbpp.math_code_policy import expression
 from las_mbpp.releases import verify
 
 
-def expression(text):
+def legacy_expression(text):
     text = text.strip()
     if not text or len(text) > 4000 or re.search(r"(?i)\b(or|answer|final|alternatively)\b", text):
         return None
@@ -105,5 +106,5 @@ def grade(directory, reference, prediction):
         path = directory / f"{name}.py"
         exec(compile(path.read_bytes(), str(path), "exec"), vars(module))
     grading.grader._sympy_parse = symbolic
-    return bool(grading.grader.grade_answer(expression(prediction).replace("π", r"\pi "),
+    return bool(grading.grader.grade_answer(prediction.replace("π", r"\pi "),
                                             reference.replace("π", r"\pi ")))

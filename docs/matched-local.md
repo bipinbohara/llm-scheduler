@@ -113,6 +113,10 @@ python -m las_mbpp.cli.matrix aggregate --campaign "$campaign"
 
 ### Replaying earlier campaigns
 
+Matched MATH-500, MBPP+ and HumanEval+ use [C11 math and code v2](matched-evidence.md#matched-math-and-code-v2). The manifest, attempt, grade and task export carry `math_code_policy`. Replays also identify `original_math_code_policy`. Older HumanEval+ records may have an empty `prompt_stub`. Replay can recover it from the pinned public release only when the exact prompt is already in the archived question and the original task identity still matches.
+
+For these three tracks, any changed retry path, changed gate input or missing history withholds **all pairs in the affected cell**, including unchanged siblings. An affected original cell also loses its use as a reference. If a response would have stopped earlier, `diagnostic_grade` and `diagnostic_ordinal` identify the first reachable terminal answer. The later repair stays in the original journal. If another reply would have been needed, its content is unknown. Both cases need fresh authorized execution for comparison. A change on the third attempt can be scored offline if it would leave the route and next send unchanged.
+
 Matched MMLU, MedXpertQA Text and both HiddenBench tracks use [the shared C11 policy](matched-evidence.md#common-choice-policy-after-pr-9). The run settings, grade and exported task carry `choice_policy`. For replays, `original_choice_policy` records the source policy. A null value means the original record predates this field. Retain its code hash. Do not assign the current policy to the source journal.
 
 Replay checks the raw producer response and each reachable voter response against their recorded digests. It rebuilds the ballot labels on a copy. Interpret these fields together.

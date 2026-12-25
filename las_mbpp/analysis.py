@@ -7,7 +7,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from las_mbpp import choice_policy, journals
+from las_mbpp import choice_policy, journals, math_code_policy
 from las_mbpp.benchmarks import SELECTED_GRADES, dataset_name
 from las_mbpp.experiment_report import distribution
 from las_mbpp.local_models import unique_object
@@ -564,6 +564,7 @@ def quality(rows):
         invalid_output_rate=invalid / len(submitted) if submitted else None,
         **recovery_metrics(recoveries),
         unresolved=unresolved,
+        provisional_numerator=sum(r["score"] for r in admitted if r["score"] is not None),
         graded=sum(r["grade_status"] == "graded" for r in submitted),
         paired=sum(r["paired"] for r in rows),
         score=sum(r["score"] for r in admitted) / len(admitted) if complete else None,
@@ -599,6 +600,9 @@ def replay_grades(report, config, terminals, source_hash, signature, release_has
     if settings.get("choice_policy") or "choice_policy" in report:
         check_grade_binding(report, dict(choice_policy=choice_policy.POLICY,
                                          original_choice_policy=settings.get("choice_policy")))
+    if settings.get("math_code_policy") or "math_code_policy" in report:
+        check_grade_binding(report, dict(math_code_policy=math_code_policy.VERSION,
+                                         original_math_code_policy=settings.get("math_code_policy")))
     diagnostic = any(entry["requires_fresh_inference"] or entry.get("retry_path_changed")
                      or entry.get("missing_evidence") for entry in report["grades"])
     if (report.get("diagnostic_only", False) is not diagnostic
@@ -621,17 +625,22 @@ def replay_grades(report, config, terminals, source_hash, signature, release_has
             check_grade_binding(entry, {"grade_changed": changed})
         if report.get("choice_policy"):
             check_grade_binding(entry, dict(choice_policy=report["choice_policy"]))
+        if report.get("math_code_policy"):
+            check_grade_binding(entry, {k: report[k] for k in ("math_code_policy", "grader_version", "sandbox")})
         retry = entry.get("retry_path_changed", entry["requires_fresh_inference"])
         gate = entry.get("gate_path_changed", False)
         missing = entry.get("missing_evidence", False)
         if "retry_path_changed" in entry and (
-            entry["requires_fresh_inference"] is not (gate or entry["additional_send_required"])
+            entry["requires_fresh_inference"] is not (gate or entry["additional_send_required"]
+                                                        or bool(report.get("math_code_policy") and retry))
             or retry is not (entry["additional_send_required"] or entry["suppressed_repair"])
             or (gate or retry or missing) != (entry["grade"].get("evaluation_status") == "incompatible_history")
         ):
             raise ValueError("Inconsistent replay eligibility")
         grades[key] = dict(score=entry["grade"], scorer_version=version,
                            choice_policy=entry.get("choice_policy"), retry_path_changed=retry,
+                           math_code_policy=entry.get("math_code_policy"),
+                           grader_version=entry.get("grader_version"),
                            gate_path_changed=gate, missing_evidence=missing,
                            suppressed_repair=entry.get("suppressed_repair", False),
                            public_decision_changed=entry.get("public_decision_changed", False),
@@ -855,6 +864,10 @@ def reconstruct(path, cell, rates=None, allocations=None, *, preflight_release=N
             public_decision_changed=grade.get("public_decision_changed", False),
             requires_fresh_inference=grade.get("requires_fresh_inference", False),
             suppressed_repair=grade.get("suppressed_repair", False),
+            grader_version=grade.get("grader_version", settings.get("grader_version")),
+            executed_sha256=outcome.get("executed_sha256"),
+            original_math_code_policy=settings.get("math_code_policy"),
+            math_code_policy=grade.get("math_code_policy", settings.get("math_code_policy")),
             original_choice_policy=settings.get("choice_policy"),
             choice_policy=grade.get("choice_policy", settings.get("choice_policy")),
             option_labels=attempts[-1].get("option_labels") if attempts else None,
@@ -911,12 +924,18 @@ def export(root, campaign, rates_path=None):
     if len({w["work_id"] for w in work + gates}) != len(work) + len(gates):
         raise ValueError("Duplicate physical work")
     groups = defaultdict(list)
+    # One changed or unknowable trajectory invalidates the comparison for
+    # the entire cell, including siblings and rows paired to that reference.
+    withheld = {r["run_id"] for r in tasks if r["math_code_policy"] and
+                (r["retry_policy_changed"] or r["gate_path_changed"] or r["missing_evidence"])}
     for row in tasks:
         ref = originals.get((row["track"], row["source_id"]))
         row["paired"] = bool(
             ref
             and ref["score"] is not None
             and row["score"] is not None
+            and ref["run_id"] not in withheld and row["run_id"] not in withheld
+            and ref["math_code_policy"] == row["math_code_policy"]
             and ref["choice_policy"] == row["choice_policy"]
             and ref["observation_sha256"] == row["observation_sha256"]
         )

@@ -6,7 +6,7 @@ import os
 from collections import Counter
 from pathlib import Path
 
-from las_mbpp import choice_policy
+from las_mbpp import choice_policy, math_code_policy
 from las_mbpp.benchmarks import PLUS_NAMES, dataset_name
 from las_mbpp.local_models import LOCAL_MODELS, BindingError, distinct_workers, unique_object
 
@@ -174,6 +174,7 @@ def profile(contract, cohort, track, ids, condition, seed, operating_point):
     return dict(
         protocol=PROTOCOL,
         choice_policy=choice_policy.POLICY if dataset_name(track) in choice_policy.TRACKS else None,
+        **({"math_code_policy": math_code_policy.VERSION} if dataset_name(track) in math_code_policy.TRACKS else {}),
         project="LLM-as-Scheduler",
         method_variant="trained-las-text-only",
         gate_application="code/public-format-signal"
@@ -261,6 +262,8 @@ def check_child(args):
         raise ValueError("Incompatible matched child configuration")
     if not args.grade_only and (
         args.dataset in choice_policy.TRACKS and p.get("choice_policy", choice_policy.POLICY) != choice_policy.POLICY
+        or args.dataset in math_code_policy.TRACKS
+        and p.get("math_code_policy", math_code_policy.VERSION) != math_code_policy.VERSION
         or os.getenv("LAS_WORKER_ATTEMPTS", "3") != "3"
         or float(os.getenv("LAS_WORKER_TIMEOUT", "300")) != 300
         or os.getenv("LAS_WORKER_MODE", "local") != "local"

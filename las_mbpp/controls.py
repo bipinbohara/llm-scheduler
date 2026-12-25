@@ -71,7 +71,8 @@ def cases(dataset, checker=None):
             plus_input=[[[-2.0, 1.0]]],
         )
         return (
-            dict(task, evalplus=name, private=problem, function_name=entry),
+            dict(task, evalplus=name, private=problem, function_name=entry,
+                 prompt_stub=f"def {entry}(xs):\n" if name == "humaneval" else ""),
             positive,
             f"def {entry}(xs): return 1.",
             "!",

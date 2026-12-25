@@ -301,6 +301,8 @@ def load_tasks(dataset, split, *, limit, task_ids, native_loader, balanced=False
                          "Implement the Python function below. Return the entire Python solution.\n\n" + prompt)
                 task = task_row(key, query, row, evalplus=PLUS_NAMES[dataset])
                 task["function_name"] = entry
+                if dataset == "humaneval-plus":
+                    task["prompt_stub"] = prompt
                 tasks.append(task)
     else:
         root, digest = release(dataset)

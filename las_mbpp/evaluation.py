@@ -138,6 +138,22 @@ def grader_metadata(plus):
                 grader_image=None if local else runtime)
 
 
+def matched_grader(dataset, runtime):
+    """Bind the checker revision and resource limits to the recorded runtime."""
+    if dataset == "math500":
+        from las_mbpp.releases import PRM
+
+        return dict(grader_version=f"prm800k@{PRM}", sandbox=dict(
+            backend="isolated_python", cpu_seconds=[6, 7], memory_bytes=1024**3, deadline_s=10,
+            sympy="1.14.0", pylatexenc="2.10"))
+    backend = runtime["grader_backend"]
+    limits = {"cpu_seconds": 180} if backend == "bwrap" else {"cpus": 1}
+    return dict(grader_version="evalplus@0.3.1", sandbox=dict(
+        backend=backend, runtime=runtime["grader_runtime"], network=False, uid=65534,
+        memory_bytes=4 * 1024**3, processes=128, deadline_s=180,
+        worker_sha256=hashlib.sha256(WORKER_SOURCE.read_bytes()).hexdigest(), **limits))
+
+
 @lru_cache(maxsize=8)
 def _probe_grader(backend, plus, offline, pinned):
     if backend == "auto":

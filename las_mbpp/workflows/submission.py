@@ -7,14 +7,15 @@ import json
 import time
 from importlib.metadata import version
 
-from las_mbpp import choice_policy
+from las_mbpp import choice_policy, math_code_policy
 from las_mbpp.benchmarks import PLUS_NAMES, SELECTED_GRADES, SIZES, load_tasks
-from las_mbpp.evaluation import grader_metadata
+from las_mbpp.evaluation import grader_metadata, matched_grader
 from las_mbpp.experiment_report import call_metrics
 from las_mbpp.local_models import LocalChatClient, get_local_model
 from las_mbpp.prompts import evidence, worker_system
 from las_mbpp.scoring import CHOICE_CONFLICT, ballot_result, grade, stage_check, subprocess_grade
 from las_mbpp.telemetry import CURRENT, event, model_node
+from las_mbpp.validation_history import submitting_worker
 
 
 def select_tasks(args, splits, native_loader):
@@ -73,6 +74,11 @@ def configure_benchmark(run, args, settings, tasks, worker, router=None):
     dataset = args.dataset
     if getattr(args, "matched", None) and dataset in choice_policy.TRACKS:
         settings["choice_policy"] = choice_policy.POLICY
+    v2 = bool(getattr(args, "matched", None) and dataset in math_code_policy.TRACKS)
+    if v2:
+        math_code_policy.validate_tasks(dataset, tasks)
+        if dataset == "math500" and (args.math_grader != "prm800k" or any(not t.get("checker") for t in tasks)):
+            raise ValueError("Matched MATH-500 requires PRM800K")
     if dataset in SIZES:
         settings.update(format_retries=args.format_retries, vote_mode=args.vote_mode,
                         balanced_mmlu=args.balanced_mmlu, adapter_sha256=run.provenance["code_sha256"])
@@ -82,13 +88,15 @@ def configure_benchmark(run, args, settings, tasks, worker, router=None):
                 raise RuntimeError("MATH-500 preflight failed")
         elif dataset == "travelplanner-sole":
             subprocess_grade("travel", tasks[0]["checker"])
-    if dataset in PLUS_NAMES:
+    if dataset in PLUS_NAMES and not v2:
         from evalplus.sanitize import sanitize
 
         if version("evalplus") != "0.3.1" or not callable(sanitize):
             raise RuntimeError("Expected EvalPlus 0.3.1 sanitizer")
     if dataset in PLUS_NAMES or dataset in ("mbpp", "humaneval"):
         settings.update(grader_metadata(dataset in PLUS_NAMES))
+    if v2:
+        settings.update(math_code_policy=math_code_policy.VERSION, **matched_grader(dataset, settings))
     run.configure(settings, tasks)
 
 
@@ -180,15 +188,10 @@ def run_submission(pipeline, *, task, client, model, **kwargs):
     for slot in task.get("agents", "ABC"):
         if f"debate_agent_{slot}" not in active:
             event("skipped_slot", slot_id=slot, reason="native_route", action=rows[-1].get("route_action"))
-    # Follow a reused candidate all the way to the worker that produced it.
-    source = rows[-1]
-    if source["stage_name"] == "final_output_unit":
-        source = next(r for r in rows if (r["stage_name"], r["agent_name"]) ==
-                      (source["route_source_stage"], source["route_source_agent"]))
-    if source["stage_name"] == "consensus":
-        source = next(r for r in rows if r["stage_name"] == "debate_final"
-                      and r["agent_name"] == f"debate_agent_{source['selected_agent']}")
+    source = submitting_worker(rows)
     producer = source["workflow_call_id"]
+    v2 = math_code_policy.active(public)
+    operation = producer
     matched_choice = task.get("matched") and task["dataset"] in choice_policy.TRACKS
     if matched_choice and task["dataset"] in choice_policy.ANSWERS:
         # Routing may reuse an intermediate worker. Validate its entire response.
@@ -209,6 +212,8 @@ def run_submission(pipeline, *, task, client, model, **kwargs):
             producer = response["_trace_call_id"]
             final = stage_check(public, response["output_text"], "format_repair")
             artifact = final["code"]
+        if v2 and task["dataset"] == "math500":
+            artifact = final["expression"]
         reason = final.get("output_format_error") if task.get("vote_mode") != "strict" else None
         calls = [call for backend in (client, kwargs.get("las_client")) if backend
                  for call in backend.calls if call.get("output_attempt") == index + 1]
@@ -220,6 +225,20 @@ def run_submission(pipeline, *, task, client, model, **kwargs):
                         producer_call_id=producer, elapsed_seconds=time.perf_counter() - started,
                         votes=votes, execution_error=failed, vote_errors=vote_errors, usage=call_metrics(calls),
                         call_ids=[c["call_id"] for c in calls])
+        if v2:
+            # The native route reuses the selected worker's public evaluation.
+            # Never feed its assembled code back through the completion parser.
+            call = next(c for c in calls if c["call_id"] == producer)
+            snapshot.update(
+                math_code_policy=math_code_policy.VERSION, operation_id=operation,
+                predecessor=call["repair_of"], remaining_allowance=retries - index,
+                cause=attempts[-1]["output_format_error"] if attempts else "initial",
+                retry_eligible=bool(reason and not failed),
+                response_sha256=call["response_sha256"], validator_input=call["response"],
+                validator_input_sha256=call["response_sha256"], finish_reason=call["finish_reason"],
+                artifact_kind=final.get("artifact_kind"), public_valid=not reason,
+                artifact_sha256=hashlib.sha256(artifact.encode()).hexdigest() if not reason else None,
+            )
         if matched_choice:
             call = next(c for c in calls if c["call_id"] == producer)
             snapshot.update(choice_policy=choice_policy.POLICY, option_labels=list(task["options"]),

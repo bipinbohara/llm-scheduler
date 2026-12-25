@@ -235,7 +235,7 @@ def invoke(task, gate, condition, gate_config=None):
 
 def sample(dataset):
     task, answer, *_ = cases(dataset)
-    task.update(split="test", task_id=1, description="public", prompt_stub="", tests=["test-canary"], matched=True)
+    task.update(split="test", task_id=1, description="public", prompt_stub=task.get("prompt_stub", ""), tests=["test-canary"], matched=True)
     task.setdefault("function_name", "")
     n = {"masbench-reasoning": 2, "masbench-scheduling": 5}.get(dataset, len(task.get("agents", [])))
     if n:

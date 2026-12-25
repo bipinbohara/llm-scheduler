@@ -1,5 +1,41 @@
 # LAS matched profile evidence
 
+## Matched math and code v2
+
+The matched profile uses [`c11-math-code-v2.0.0`](../las_mbpp/math_code_policy.py) for three tracks. The public grammar is vendored from the shared v2 specification. The native loader supplies HumanEval+ with the released public stub. The graph still uses the existing worker prompts, model placement, gate configuration and scheduler. A valid but wrong result ends the operation. Only a public syntax failure allows the submitting actor to repair the format, with three total answer attempts including any before a restart.
+
+| Check | Before at `64909ba` | Acceptance target |
+|---|---:|---:|
+| Synthetic MATH-500, MBPP+, HumanEval+ | 48/61, 37/43, 28/43 | 61/61, 43/43, 43/43 |
+| Frozen public forms in selection order | 491/495, 373/373, 159/159 | 495/495, 373/373, 159/159 |
+| Synthetic and flagged PRM grades | 13/17, 0/4 | 17/17, 4/4 |
+| Scripted math repairs | 2/4 | 4/4 |
+| Isolated EvalPlus controls | 7/8 | 8/8 |
+| [Native v2 workflows](../tests/c11_v2_driver.py) | No v2 driver | 65/65 |
+
+The selected MATH-500 release uses PRM800K `7ecc794703b2877f63226f2477a49b34f9b25163` in a bounded subprocess. Positions 313, 320, 466 and 470 exercise currency and matrices. The standard acceptance run screens all frozen forms and privately checks these four flagged positions. Use `--full-math` to grade all selected references.
+
+The [isolated grader](matched-local.md#isolated-python-grading) uses EvalPlus 0.3.1 with sanitized MBPP+ v0.2.0 and HumanEval+ v0.1.10. The public check compiles syntax without execution. It preserves a complete module or joins a HumanEval+ body to the public stub once. A base-only pass earns zero on the primary metric. The base and augmented reports share one sealed attempt. A missing suite or failed checker leaves the grade unresolved. The released empty extra suite counts as satisfied after base success. HumanEval/32's pinned canonical candidate passes base and fails extra. Separate synthetic roots check the guarded progress correction.
+
+The authoritative task journal contains the producer's UTF-8 response, identical validator input, artifact, individual SHA-256 digests, operation owner, predecessor, remaining budget and retry decision. The checker runs after verification of the durable seal. A valid program's grade includes `executed_sha256` and both suite statuses and counts. The settings and replay record the checker version and sandbox limits. See [historical comparisons](matched-local.md#replaying-earlier-campaigns) for cases where only a diagnostic grade is possible.
+
+The [CI job](../.github/workflows/c11.yml) runs all 147 synthetic public controls without model or release dependencies. The local fixture keeps the inputs and parsing expectations from the shared public panel. For complete verification use the [prepared offline environment](matched-local.md#setup), set `KIT` to the shared v2 kit and `RELEASE` to its pinned data directory. Keep the native `BENCHMARK_DATA_ROOT` and `LAS_TEST_TRAINED_GATE` paths configured for repository tests.
+
+```bash
+export LAS_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONPATH="$PWD"
+export LAS_GRADER_BACKEND=bwrap
+out=$(mktemp -d)
+export C11_V2_EVIDENCE="$out/native-index.jsonl"
+python -B -m unittest discover -s tests -p test_c11_policy.py
+python -B "$KIT/accept.py" --project LLM-as-Scheduler --repo "$PWD" --release "$RELEASE" --out "$out/after"
+python -B -m pytest -p no:cacheprovider -q
+git diff --check
+```
+
+The driver blocks live requests and uses temporary native campaigns. The optional index records request hashes, public decisions, send and seal order, execution hashes and offline results. Verify all five stages in `after/summary.json`. These checks measure conformance with scripted inference. They do not estimate model accuracy.
+
 ## Common choice policy after PR #9
 
 The shared policy is `c11-choice-v1.0.0`. The [production parser](../las_mbpp/choice_policy.py) uses the kit's pure decision functions. Private scoring, strict post-vote tallying, retry ownership, submission sealing and replay use the Scheduler implementation. Non-matched profiles retain their previous answer and ballot grammar. The cohort and release pins are unchanged.
