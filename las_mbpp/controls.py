@@ -113,6 +113,7 @@ def cases(dataset, checker=None):
 
 def validate_grader(dataset, checker=None):
     task, *answers = cases(dataset, checker)
+    task["matched"] = True
     for index, answer in enumerate(answers):
         votes = {"post": [dict(agent=a, label=answer or None) for a in "AB"]}
         if index == 1 and dataset == "travelplanner-sole":

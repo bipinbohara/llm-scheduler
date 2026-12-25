@@ -206,10 +206,10 @@ def generation_options(name, served, temperature, limit, *, baseline=False):
     return options
 
 
-def reply_text(message, final_only=False):
+def reply_text(message, final_only=False, *, preserve=False):
     content = message.get("content")
-    if isinstance(content, str) and content.strip():
-        return content.strip(), "content"
+    if isinstance(content, str) and (content.strip() or preserve):
+        return content if preserve else content.strip(), "content" if content.strip() else None
     if isinstance(content, list):
         parts = []
         for part in content:
@@ -217,10 +217,11 @@ def reply_text(message, final_only=False):
                 if final_only and part.get("type") not in ("text", "output_text"):
                     continue
                 part = part.get("text") or part.get("content") or part.get("value")
-            if isinstance(part, str) and part.strip():
+            if isinstance(part, str) and (part.strip() or preserve):
                 parts.append(part)
         if parts:
-            return "\n".join(parts).strip(), "content"
+            value = "\n".join(parts)
+            return value if preserve else value.strip(), "content" if value.strip() else None
     if not final_only:
         for channel in ("reasoning_content", "reasoning", "refusal", "tool_calls"):
             value = message.get(channel)
@@ -403,7 +404,9 @@ class LocalChatClient:
                             raise ValueError("Missing completion content")
                     elif not isinstance(content, (str, list)):
                         raise ValueError("Invalid completion content")
-                    text, channel = reply_text(message, uncapped or self.baseline or ballot is not None)
+                    # Preserve whitespace and line endings for sealed response hashes.
+                    text, channel = reply_text(message, uncapped or self.baseline or ballot is not None,
+                                               preserve=uncapped and call.get("role_class") == "worker")
                     category = None
                     if uncapped and time.perf_counter() - sent > self.timeout:
                         category = "timeout"
@@ -414,7 +417,10 @@ class LocalChatClient:
                     elif finish == "content_filter":
                         category = "content_filter"
                         text = ""
-                    elif not text and ballot is None:
+                    elif uncapped and finish in ("length", "max_tokens", "max_output_tokens"):
+                        category = "generation_limit"
+                        text = ""
+                    elif not text.strip() and ballot is None:
                         _, channel = reply_text(choice["message"])
                         if channel in ("reasoning", "reasoning_content"):
                             category = "reasoning_only"

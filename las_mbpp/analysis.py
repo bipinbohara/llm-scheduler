@@ -7,7 +7,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from las_mbpp import journals
+from las_mbpp import choice_policy, journals
 from las_mbpp.benchmarks import SELECTED_GRADES, dataset_name
 from las_mbpp.experiment_report import distribution
 from las_mbpp.local_models import unique_object
@@ -596,7 +596,11 @@ def replay_grades(report, config, terminals, source_hash, signature, release_has
     if bound:
         expected.update(run_id=config["run_id"], signature=signature, metric=metric)
     check_grade_binding(report, expected)
-    diagnostic = any(entry["requires_fresh_inference"] for entry in report["grades"])
+    if settings.get("choice_policy") or "choice_policy" in report:
+        check_grade_binding(report, dict(choice_policy=choice_policy.POLICY,
+                                         original_choice_policy=settings.get("choice_policy")))
+    diagnostic = any(entry["requires_fresh_inference"] or entry.get("retry_path_changed")
+                     or entry.get("missing_evidence") for entry in report["grades"])
     if (report.get("diagnostic_only", False) is not diagnostic
             or diagnostic and report["metrics"]["complete_score"] is not None):
         raise ValueError("Inconsistent replay eligibility")
@@ -615,9 +619,25 @@ def replay_grades(report, config, terminals, source_hash, signature, release_has
             prior = originals.get(key)
             changed = entry["grade"] != prior["score"] if prior else None
             check_grade_binding(entry, {"grade_changed": changed})
+        if report.get("choice_policy"):
+            check_grade_binding(entry, dict(choice_policy=report["choice_policy"]))
+        retry = entry.get("retry_path_changed", entry["requires_fresh_inference"])
+        gate = entry.get("gate_path_changed", False)
+        missing = entry.get("missing_evidence", False)
+        if "retry_path_changed" in entry and (
+            entry["requires_fresh_inference"] is not (gate or entry["additional_send_required"])
+            or retry is not (entry["additional_send_required"] or entry["suppressed_repair"])
+            or (gate or retry or missing) != (entry["grade"].get("evaluation_status") == "incompatible_history")
+        ):
+            raise ValueError("Inconsistent replay eligibility")
         grades[key] = dict(score=entry["grade"], scorer_version=version,
+                           choice_policy=entry.get("choice_policy"), retry_path_changed=retry,
+                           gate_path_changed=gate, missing_evidence=missing,
+                           suppressed_repair=entry.get("suppressed_repair", False),
+                           public_decision_changed=entry.get("public_decision_changed", False),
+                           requires_fresh_inference=entry["requires_fresh_inference"],
                            scoring_seconds=entry.get("grading_elapsed_s"),
-                           diagnostic=entry["requires_fresh_inference"])
+                           diagnostic=retry or gate or missing)
     if expected_keys:
         raise ValueError("Missing replay key")
     return grades
@@ -829,7 +849,16 @@ def reconstruct(path, cell, rates=None, allocations=None, *, preflight_release=N
             grade_status="graded" if resolved else "method_failure" if failure else "unresolved",
             complete=bool(outcome.get("valid_answer")) if resolved or failure else None,
             extracted_answer_ref=[run, selected, "grade", "parsed_prediction"],
-            retry_policy_changed=grade.get("diagnostic", False),
+            retry_policy_changed=grade.get("retry_path_changed", False),
+            gate_path_changed=grade.get("gate_path_changed", False),
+            missing_evidence=grade.get("missing_evidence", False),
+            public_decision_changed=grade.get("public_decision_changed", False),
+            requires_fresh_inference=grade.get("requires_fresh_inference", False),
+            suppressed_repair=grade.get("suppressed_repair", False),
+            original_choice_policy=settings.get("choice_policy"),
+            choice_policy=grade.get("choice_policy", settings.get("choice_policy")),
+            option_labels=attempts[-1].get("option_labels") if attempts else None,
+            response_sha256=attempts[-1].get("response_sha256") if attempts else None,
             output_attempt=len(attempts),
             artifact_hash=record.get("artifact_hash"),
             parser_version=config.get("settings", {}).get("adapter_sha256"),
@@ -888,6 +917,7 @@ def export(root, campaign, rates_path=None):
             ref
             and ref["score"] is not None
             and row["score"] is not None
+            and ref["choice_policy"] == row["choice_policy"]
             and ref["observation_sha256"] == row["observation_sha256"]
         )
         row["history_changed"] = ref["history_hash"] != row["history_hash"] if row["paired"] else None

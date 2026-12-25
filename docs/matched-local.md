@@ -104,7 +104,7 @@ Resume with the remaining allowance. A confirmed non-execution at ordinal three 
 python -m las_mbpp.cli.matrix resume --authorize-local --requirements "$R" --gate "$GATE" --campaign "$campaign"
 ```
 
-Regrade and rebuild locally without inference. Replay preserves previous versions by digest. Supply the original pinned assets and data root. Changed public validation or gate inputs require fresh evidence. A changed score alone can use replay.
+Regrade and rebuild locally without inference. Replay preserves previous versions by digest. Supply the original pinned assets and data root. A changed score alone can use replay. Check the public validation history before using regraded results in a comparison.
 
 ```bash
 python -m las_mbpp.cli.matrix regrade --campaign "$campaign"
@@ -112,6 +112,19 @@ python -m las_mbpp.cli.matrix aggregate --campaign "$campaign"
 ```
 
 ### Replaying earlier campaigns
+
+Matched MMLU, MedXpertQA Text and both HiddenBench tracks use [the shared C11 policy](matched-evidence.md#common-choice-policy-after-pr-9). The run settings, grade and exported task carry `choice_policy`. For replays, `original_choice_policy` records the source policy. A null value means the original record predates this field. Retain its code hash. Do not assign the current policy to the source journal.
+
+Replay checks the raw producer response and each reachable voter response against their recorded digests. It rebuilds the ballot labels on a copy. Interpret these fields together.
+
+| Field | Meaning for a matched comparison |
+|---|---|
+| `public_decision_changed` | A public validation result or extraction changed. A change on an exhausted attempt alone cannot create a fourth send. |
+| `retry_path_changed` | The old and new policies disagree about whether the operation would send again. The primary estimate is withheld. The task export calls this `retry_policy_changed`. |
+| `suppressed_repair` | A response now ends the operation earlier. Its historical successor stays in the journal and receives no credit in the new comparison. |
+| `gate_path_changed` | A validator input or pass signal seen by the gate changed. The recorded route cannot establish what the scheduler would now do. |
+| `requires_fresh_inference` | A new send or an affected gate path needs fresh evidence. Replay never performs that send. |
+| `missing_evidence` | A required historical input is unavailable. Review the source run. Leave the estimate unresolved. |
 
 Keep the original campaign and its preflight metadata together. A replay checks the native dataset, release, grader method, selection, submission journal and original grades before writing a new version. The replay scorer can differ from the original. If the public parser would have requested a repair, or a malformed response previously ended an operation with attempts left, replay marks the task `requires_fresh_inference`. The diagnostic score cannot complete the comparison. Regrading and aggregation never send model requests.
 

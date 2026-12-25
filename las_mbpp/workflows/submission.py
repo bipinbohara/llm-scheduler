@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from importlib.metadata import version
 
+from las_mbpp import choice_policy
 from las_mbpp.benchmarks import PLUS_NAMES, SELECTED_GRADES, SIZES, load_tasks
 from las_mbpp.evaluation import grader_metadata
 from las_mbpp.experiment_report import call_metrics
@@ -69,6 +71,8 @@ def configure_benchmark(run, args, settings, tasks, worker, router=None):
             settings[prefix + "binding"] = {**config, "timeout": client.timeout,
                                             "transport_attempts": client.attempts}
     dataset = args.dataset
+    if getattr(args, "matched", None) and dataset in choice_policy.TRACKS:
+        settings["choice_policy"] = choice_policy.POLICY
     if dataset in SIZES:
         settings.update(format_retries=args.format_retries, vote_mode=args.vote_mode,
                         balanced_mmlu=args.balanced_mmlu, adapter_sha256=run.provenance["code_sha256"])
@@ -112,13 +116,20 @@ def collect_votes(task, client, model, rows=None):
                 user_prompt=prompt, ballot=prior["agent_output"] if prior else "",
             )
             CURRENT.get().repair_of = None
-            eligible = result["ok"] and result["finish_reason"] != "length"
-            label, conflict = ballot_result(result["output_text"], task["options"]) if eligible else (None, False)
+            eligible = result["ok"] and result["finish_reason"] not in ("length", "max_tokens", "max_output_tokens")
+            label, conflict = ballot_result(
+                result["output_text"], task["options"], matched=bool(task.get("matched"))
+            ) if eligible else (None, False)
             previous = result.get("_trace_call_id")
             attempts.append(dict(ordinal=ordinal, call_id=previous, label=label,
                                  retry_reason="invalid_ballot" if eligible and not label and not conflict else None,
                                  conflicting_choices=conflict))
-            if label or not eligible or conflict:
+            retry = bool(eligible and not label and not conflict and ordinal <= CURRENT.get().run.settings["format_retries"])
+            if task.get("matched"):
+                attempts[-1].update(retry_scheduled=retry, finish_reason=result["finish_reason"],
+                                    response_sha256=hashlib.sha256(result["output_text"].encode()).hexdigest())
+                event("ballot_attempt", phase=phase, agent=agent, **attempts[-1])
+            if not retry:
                 break
         votes.append(dict(agent=agent, label=label, attempts=attempts, error=result["error"], call_id=previous,
                           timed_out=result.get("failure_category") == "timeout",
@@ -178,6 +189,11 @@ def run_submission(pipeline, *, task, client, model, **kwargs):
         source = next(r for r in rows if r["stage_name"] == "debate_final"
                       and r["agent_name"] == f"debate_agent_{source['selected_agent']}")
     producer = source["workflow_call_id"]
+    matched_choice = task.get("matched") and task["dataset"] in choice_policy.TRACKS
+    if matched_choice and task["dataset"] in choice_policy.ANSWERS:
+        # Routing may reuse an intermediate worker. Validate its entire response.
+        final = stage_check(public, source["agent_output"], "submission")
+        artifact = final["code"]
     for index in range(retries + 1):
         trace.output_attempt = index + 1
         if index:
@@ -204,6 +220,10 @@ def run_submission(pipeline, *, task, client, model, **kwargs):
                         producer_call_id=producer, elapsed_seconds=time.perf_counter() - started,
                         votes=votes, execution_error=failed, vote_errors=vote_errors, usage=call_metrics(calls),
                         call_ids=[c["call_id"] for c in calls])
+        if matched_choice:
+            call = next(c for c in calls if c["call_id"] == producer)
+            snapshot.update(choice_policy=choice_policy.POLICY, option_labels=list(task["options"]),
+                            response_sha256=call["response_sha256"], finish_reason=call["finish_reason"])
         attempts.append(snapshot)
         event("output_attempt", **snapshot)
         if not retry:

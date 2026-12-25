@@ -529,3 +529,32 @@ def test_evalplus_oracle_pin():
     from las_mbpp.code_grader import prepare_plus
     pytest.importorskip("evalplus.eval")
     assert callable(prepare_plus())
+
+
+def test_common_c11_acceptance(tmp_path):
+    from pathlib import Path
+    from las_mbpp.choice_policy import POLICY
+
+    root = Path(__file__).resolve().parents[1]
+    report = tmp_path / "panel.json"
+    subprocess.run([sys.executable, "-B", "tests/c11/verify.py", "--project", "LLM-as-Scheduler",
+                    "--repo", str(root), "--json", str(report)], cwd=root, check=True)
+    data = json.loads(report.read_text())
+    assert data["policy"] == POLICY == "c11-choice-v1.0.0"
+    assert data["field_checks"] == 17898
+    assert {k: v["passed"] for k, v in data["summary"].items()} == dict(core=354, guards=28, rosters=12)
+
+
+def test_c11_legacy_channel_and_invalid_schema():
+    text = "<think>draft</think>\nFinal Answer: C\nC!"
+    task = dict(dataset="mmlu", options="ABCD", private=dict(label="C"))
+    assert grade(task, text)["correct"]  # The legacy raw channel accepted this suffix.
+    assert not grade(dict(task, matched=True), text)["valid_answer"]
+    assert scoring.ballot_result("<answer>A</answer><answer>B</answer>", "ABCD", matched=False) == (None, False)
+    assert scoring.ballot_result("<answer>A</answer><answer>B</answer>", "ABCD") == (None, True)
+    for bad in ("", "ABA", ["AA"], "Ab", ["Σ"], ["A", None]):
+        with pytest.raises(ValueError):
+            public_check(dict(task, matched=True, options=bad), "A")
+    for key in ("", "BC", "E"):
+        result = scoring.grade_prediction(dict(task, matched=True, private={"label": key}), "B")
+        assert result["evaluation_error"] == "grader_failure" and result["correct"] is None

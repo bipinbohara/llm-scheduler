@@ -12,7 +12,7 @@ from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 
-from las_mbpp import planning
+from las_mbpp import choice_policy, planning
 from las_mbpp.evaluation import grade_plus, grader_lease
 from las_mbpp.math_grader import expression
 from las_mbpp.telemetry import observe
@@ -45,7 +45,14 @@ def number(text):
     return Decimal(text.replace(",", "")) if DECIMAL.fullmatch(text) else None
 
 
-def choice_result(text, options):
+def choice_result(text, options, *, ballot=False):
+    decision = choice_policy.decide(text, options, ballot=ballot)
+    if decision in (choice_policy.MALFORMED, choice_policy.CONFLICT):
+        return None, decision == choice_policy.CONFLICT
+    return decision, False
+
+
+def _legacy_choice_result(text, options):
     """Return the public label and whether distinct selections make the answer terminal."""
     text = "\n".join(text.splitlines())
     field = DESIGNATED_CHOICE.search(text)
@@ -69,7 +76,9 @@ def choice(text, options):
     return choice_result(text, options)[0]
 
 
-def ballot_result(text, options):
+def ballot_result(text, options, *, matched=True):
+    if matched:
+        return choice_result(text, options, ballot=True)
     wrapped = re.search(r"</?think>", text, re.I)
     if wrapped:
         parts = re.split(r"</think>", text, flags=re.I)
@@ -81,7 +90,7 @@ def ballot_result(text, options):
             return None, False
     text = text.strip()
     if not wrapped and not text.lower().startswith("<answer>"):
-        return choice_result(text, options)
+        return _legacy_choice_result(text, options)
     match = re.fullmatch(r"<answer>\s*([A-Z])\s*</answer>|([A-Z])", text, re.I)
     if match:
         label = (match[1] or match[2]).upper()
@@ -93,11 +102,14 @@ def ballot(text, options):
     return ballot_result(text, options)[0]
 
 
-def tally(roster, votes, gold=None):
+def tally(roster, votes, gold=None, *, options=None):
     counts = Counter(v["agent"] for v in votes)
     singles = [v for v in votes if v["agent"] in roster and counts[v["agent"]] == 1]
-    parsed = [v["label"] for v in singles if v["label"] is not None and not v.get("error")
-              and not v.get("timed_out")]
+    eligible = {v["agent"]: v["label"] for v in singles
+                if v.get("label") is not None and (options is None or v["label"] in options)
+                and not any(v.get(k) for k in ("error", "timed_out", "truncated"))
+                and v.get("finish_reason") not in ("length", "max_tokens", "max_output_tokens")}
+    parsed = list(eligible.values())
     duplicates = sorted(k for k, count in counts.items() if count > 1)
     outsiders = sorted(counts.keys() - set(roster))
     n = len(roster)
@@ -112,7 +124,7 @@ def tally(roster, votes, gold=None):
         hits = parsed.count(gold)
         result.update(correct_votes=hits, fraction=hits / n, strict_majority=complete and hits * 2 > n,
                       recorded_majority=bool(parsed) and hits * 2 > len(parsed),
-                      individual_correct={v["agent"]: v.get("label") == gold for v in singles},
+                      individual_correct={v["agent"]: eligible.get(v["agent"]) == gold for v in singles},
                       tie=complete and hits * 2 == n)
     return result
 
@@ -194,7 +206,8 @@ def public_check(task, text):
     if dataset.startswith("hiddenbench"):
         valid = len(text) == 1 and text in task["options"]
     elif dataset in ("mmlu", "medxpertqa-text"):
-        label, conflict = choice_result(text, task["options"])
+        parser = choice_result if task.get("matched") else _legacy_choice_result
+        label, conflict = parser(text, task["options"])
         if conflict:
             return text, CHOICE_CONFLICT
         valid = label is not None
@@ -268,9 +281,10 @@ def grade(task, text, votes=None):
     text, reason = public_check(task, text if isinstance(text, str) else "")
     valid = reason is None
     if dataset in ("mmlu", "medxpertqa-text"):
-        if private["label"] not in task["options"]:
+        if private["label"] not in choice_policy.allowed(task["options"]):
             raise ValueError("Invalid answer key")
-        label = choice(text, task["options"])
+        parser = choice_result if task.get("matched") else _legacy_choice_result
+        label, _ = parser(text, task["options"])
         return dict(valid_answer=valid, correct=label == private["label"], parsed_prediction=label,
                     **{k: private[k] for k in ("question_type", "medical_task", "subject") if k in private})
     if dataset == "gsm8k":
@@ -280,10 +294,11 @@ def grade(task, text, votes=None):
         return dict(valid_answer=valid, correct=number(text) == expected,
                     parsed_prediction=str(number(text)) if valid else None)
     if dataset.startswith("hiddenbench"):
-        if private not in task["options"]:
+        options = choice_policy.allowed(task["options"])
+        if private not in options:
             raise ValueError("Invalid HiddenBench key")
         decision = text == private
-        details = {phase: tally(task["agents"], group, private) for phase, group in (votes or {}).items()}
+        details = {phase: tally(task["agents"], group, private, options=options) for phase, group in (votes or {}).items()}
         if task["vote_mode"] == "strict":
             for phase in ("pre", "post"):
                 if phase not in details:
