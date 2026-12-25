@@ -189,8 +189,8 @@ def test_itinerary_shape_and_skipped_constraints(tmp_path):
 
 def test_math_screen_and_timeout(monkeypatch):
     assert expression(r"\boxed{\frac{1}{2}}") == r"\frac{1}{2}"
-    assert expression("(x]") and expression("[") and expression("$$3$$") == "3"
-    for invalid in ("x)", "1\n2", r"$\boxed{2}$", "a" * 4001, "{" * 26 + "}" * 26):
+    assert expression("(-1,5]") == "(-1,5]" and expression("[0,1)") == "[0,1)"
+    for invalid in ("(x]", "[", "$$3$$", "x)", "1\n2", r"$\boxed{2}$", "a" * 4001, "{" * 26 + "}" * 26):
         assert expression(invalid) is None
 
     def timeout(*args, **kwargs):

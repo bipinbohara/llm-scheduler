@@ -12,12 +12,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from las_mbpp import journals
+from las_mbpp import journals, math_code_policy
 from las_mbpp.benchmarks import PLUS_NAMES, dataset_name
 from las_mbpp.checkpoints import verified_gate
 from las_mbpp.config import DEFAULT_GATE_CHECKPOINT, DEFAULT_RESULTS_DIR, PROJECT_ROOT
 from las_mbpp.controls import validate_grader
-from las_mbpp.evaluation import grader_metadata
+from las_mbpp.evaluation import grader_metadata, matched_grader
 from las_mbpp.keys import load_env_file
 from las_mbpp.local_models import BindingError, LocalChatClient, bindings, unique_object
 from las_mbpp.matched import (
@@ -240,6 +240,9 @@ def preflight(report, checkpoint, root=DEFAULT_RESULTS_DIR):
                 )
                 if args.dataset in PLUS_NAMES:
                     info.update(grader_metadata(True))
+                if args.dataset in math_code_policy.TRACKS:
+                    math_code_policy.validate_tasks(args.dataset, rows)
+                    info.update(math_code_policy=math_code_policy.VERSION, **matched_grader(args.dataset, info))
                 validate_grader(args.dataset, rows[0].get("checker"))
                 info["grader"] = "positive, negative and malformed passed"
             except (OSError, ValueError, KeyError, RuntimeError, ImportError, subprocess.SubprocessError) as exc:

@@ -10,11 +10,12 @@ import subprocess
 import sys
 from collections import Counter
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 
-from las_mbpp import choice_policy, planning
+from las_mbpp import choice_policy, math_code_policy, planning
 from las_mbpp.evaluation import grade_plus, grader_lease
-from las_mbpp.math_grader import expression
+from las_mbpp.math_grader import legacy_expression
 from las_mbpp.telemetry import observe
 
 DECIMAL = re.compile(r"[+-]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)")
@@ -147,7 +148,15 @@ def feasible(start, calendars):
     return not any(start < end and begin < start + 20 for calendar in calendars for begin, end in calendar)
 
 
-def inspect_code(text, name):
+def inspect_code(text, name, *, stub=None):
+    """Check a complete module or a completion under a released public stub."""
+    dataset = "mbpp-plus" if stub is None else "humaneval-plus"
+    public = dict(dataset=dataset, function_name=name, prompt_stub=stub,
+                  evalplus="mbpp" if stub is None else "humaneval")
+    return math_code_policy.inspect_submission(public, text)[:2]
+
+
+def _legacy_inspect_code(text, name):
     if not text.strip():
         return "", "missing_code"
     if text.count("```") > 2:
@@ -200,8 +209,10 @@ def worker_answer(text, *, code=False):
 def public_check(task, text):
     """Only public grammar and entry point checks may affect the graph or regeneration."""
     dataset = task["dataset"]
+    if math_code_policy.active(task):
+        return math_code_policy.inspect_submission(math_code_policy.project(task), text)[:2]
     if "evalplus" in task:
-        return inspect_code(text, task["function_name"])
+        return _legacy_inspect_code(text, task["function_name"])
     text = text.strip()
     if dataset.startswith("hiddenbench"):
         valid = len(text) == 1 and text in task["options"]
@@ -214,7 +225,7 @@ def public_check(task, text):
     elif dataset == "gsm8k":
         valid = number(text) is not None
     elif dataset == "math500":
-        valid = expression(text) is not None
+        valid = legacy_expression(text) is not None
     elif dataset == "masbench-reasoning":
         valid = tokens(text) not in ([], ["answer"], ["final", "answer"])
     elif dataset == "masbench-scheduling":
@@ -240,8 +251,18 @@ def stage_check(task, text, stage=None):
         # Preserve a valid signed number. The generic bullet fallback would drop its minus sign.
         if task["dataset"] not in ("gsm8k", "math500") or number(text) is None:
             text = worker_answer(text)
-    artifact, reason = public_check(task, text)
-    return dict(code=artifact, pass_count=int(reason is None), total_count=1, passed_all=reason is None,
+    detail = {}
+    if math_code_policy.active(task):
+        artifact, reason, kind = math_code_policy.inspect_submission(math_code_policy.project(task), text)
+        detail["artifact_kind"] = kind
+        if task["dataset"] == "math500":
+            # Preserve the original graph text for the gate and peer prompts.
+            # Only the terminal submission uses the extracted expression.
+            detail["expression"] = artifact
+            artifact = text.strip()
+    else:
+        artifact, reason = public_check(task, text)
+    return dict(code=artifact, **detail, pass_count=int(reason is None), total_count=1, passed_all=reason is None,
                 exec_status="Public format check", exec_error=reason, failures=[],
                 feedback_text=reason or "Public format accepted.", output_format_error=reason)
 
@@ -266,8 +287,10 @@ def subprocess_grade(kind, *args):
     return json.loads(proc.stdout)
 
 
-def grade_prediction(task, text, votes=None):
+def grade_prediction(task, text, votes=None, *, verified=None):
     try:
+        if verified is not None:
+            return grade(task, text, votes, verified=verified)
         return grade(task, text, votes)
     except (TimeoutError, subprocess.TimeoutExpired):
         return dict(valid_answer=None, correct=None, evaluation_error="grader_timeout")
@@ -276,9 +299,17 @@ def grade_prediction(task, text, votes=None):
 
 
 @observe("evaluation.final_scoring", "grading")
-def grade(task, text, votes=None):
-    dataset, private = task["dataset"], task["private"]
-    text, reason = public_check(task, text if isinstance(text, str) else "")
+def grade(task, text, votes=None, *, verified=None):
+    dataset = task["dataset"]
+    matched = math_code_policy.active(task)
+    if matched:
+        if verified is None:
+            text, reason, _ = math_code_policy.inspect_submission(math_code_policy.project(task), text)
+        else:
+            text, reason = verified
+    else:
+        text, reason = public_check(task, text if isinstance(text, str) else "")
+    private = task["private"]
     valid = reason is None
     if dataset in ("mmlu", "medxpertqa-text"):
         if private["label"] not in choice_policy.allowed(task["options"]):
@@ -330,16 +361,31 @@ def grade(task, text, votes=None):
             return planning.grade_travel(None, private, None, None)
         return subprocess_grade("travel", task["checker"], private, plan)
     if dataset == "math500":
-        correct = valid and subprocess_grade("math", task.get("checker"), private, text)
-        return dict(valid_answer=valid, correct=correct, parsed_prediction=expression(text),
+        if matched and not task.get("checker"):
+            raise ValueError("Matched MATH-500 requires the pinned PRM800K checker")
+        parsed = (text if valid else None) if matched else legacy_expression(text)
+        correct = valid and subprocess_grade("math", task.get("checker"), private,
+                                              parsed if task.get("checker") else text)
+        return dict(valid_answer=valid, correct=correct, parsed_prediction=parsed,
                     extraction_status="ok" if valid else "invalid_expression")
     if "evalplus" in task:
+        # The sanitized release represents an explicitly empty extra suite as {}.
+        extra = private.get("plus_input")
+        if (not isinstance(private.get("base_input"), list) or
+                not (isinstance(extra, list) or task["evalplus"] == "mbpp" and extra == {})):
+            raise ValueError("Missing EvalPlus test suite")
         suites = grade_plus(task, text) if valid else {
             name: {"status": "invalid", "passed": 0, "total": len(private[name + "_input"])}
             for name in ("base", "plus")
         }
         base = suites["base"]["status"] == "pass"
         plus = base and suites["plus"]["status"] == "pass"
-        return dict(valid_answer=valid and all(s["status"] != "timeout" for s in suites.values()),
-                    correct=plus, evalplus_base_correct=base, evalplus_plus_correct=plus, suites=suites)
+        timeout = any(s["status"] == "timeout" for s in suites.values())
+        result = dict(valid_answer=valid and (matched or not timeout), correct=plus,
+                      evalplus_base_correct=base, evalplus_plus_correct=plus, suites=suites)
+        if matched:
+            result.update(executed_sha256=sha256(text.encode()).hexdigest() if valid else None,
+                          execution_status="invalid" if not valid else "timeout" if timeout else
+                          "pass" if plus else "fail")
+        return result
     raise ValueError(f"Missing grader for {dataset}")

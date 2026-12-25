@@ -23,7 +23,7 @@ from urllib.parse import quote, parse_qsl, unquote, urlsplit, urlunsplit
 import fcntl
 import pandas as pd
 
-from las_mbpp import choice_policy, journals
+from las_mbpp import choice_policy, journals, math_code_policy
 from las_mbpp.benchmarks import PLUS_NAMES
 from las_mbpp.matched import digest as artifact_digest
 from las_mbpp.experiment_report import (
@@ -345,6 +345,12 @@ def grade_binding(record, release_hash, metric, version):
                 parser_version=version, scorer_version=version)
 
 
+def policy_binding(settings):
+    if not settings.get("math_code_policy"):
+        return {}
+    return {key: settings[key] for key in ("math_code_policy", "grader_version", "sandbox")}
+
+
 def check_grade_binding(row, expected):
     # JSON equality must distinguish integer task IDs from booleans and floats.
     for field, value in expected.items():
@@ -367,6 +373,9 @@ def validate_saved_grade(row, record, settings, signature, source_hash, release_
                         extracted_answer=row["score"].get("parsed_prediction", record["summary"]["final_code"]))
         if settings.get("choice_policy"):
             expected["choice_policy"] = settings["choice_policy"]
+        expected.update(policy_binding(settings))
+        if settings.get("math_code_policy") and settings["dataset"] in PLUS_NAMES:
+            check_grade_binding(row["score"], dict(executed_sha256=record["output_attempts"][-1]["artifact_sha256"]))
         check_grade_binding(row, expected)
     if grade_outcome(row["score"]) not in ("correct", "incorrect", "invalid"):
         raise ValueError("Unresolved grade in completed grade journal")
@@ -817,6 +826,7 @@ class RunArtifacts:
             summary[field] = summary["measured_" + field]
         if score is not None:
             checked = attempts[-1]
+            summary.update(policy_binding(self.settings))
             format_valid = (None if checked["execution_error"] else score["valid_answer"] if task.get("vote_mode") == "strict"
                             else not checked["output_format_error"])
             summary.update(tests_passed=None, tests_total=None, format_valid=format_valid,
@@ -875,7 +885,7 @@ class RunArtifacts:
     def replay(self, tasks, compare_profile=None):
         """Reconstruct a selected cohort without loading a model or modifying its inference journal."""
         from las_mbpp.benchmarks import SELECTED_GRADES
-        from las_mbpp.evaluation import grader_metadata
+        from las_mbpp.evaluation import grader_metadata, matched_grader
         from las_mbpp.validation_history import inspect_history
         from las_mbpp.releases import sha256
         from las_mbpp.scoring import grade_prediction
@@ -887,6 +897,17 @@ class RunArtifacts:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             saved = json.loads(self.config_path.read_text())
             selected = {(t["split"], t["task_id"]): identity(t) for t in tasks}
+            settings = saved["settings"]
+            stamped = settings.get("math_code_policy")
+            v2 = bool(settings.get("matched") and self.dataset in math_code_policy.TRACKS)
+            if v2 and stamped is not None and stamped != math_code_policy.VERSION:
+                raise ValueError("Unknown historical math/code policy")
+            if (not stamped and self.dataset == "humaneval-plus"
+                    and saved["selected_items"] != list(selected.values())
+                    and all(t.get("prompt_stub") and t["description"].endswith(t["prompt_stub"]) for t in tasks)):
+                # Pre-v2 releases already bound the exact public prompt in the
+                # description. Only the redundant prompt_stub field was empty.
+                selected = {(t["split"], t["task_id"]): identity(dict(t, prompt_stub="")) for t in tasks}
             if (saved["run_id"] != self.run_id or saved["result_stem"] != self.stem
                     or saved["settings"]["dataset"] != self.dataset
                     or saved["selected_items"] != list(selected.values()) or len(selected) != len(tasks)):
@@ -919,9 +940,14 @@ class RunArtifacts:
             # Standalone code grades follow submission order. PRM and planning follow the selection.
             cohort = tasks
             if self.dataset in PLUS_NAMES:
-                runtime = grader_metadata(True)
+                runtime.update(grader_metadata(True))
                 by_id = {(t["split"], t["task_id"]): t for t in tasks}
                 cohort = [by_id[key] for key in self.records]
+            if v2:
+                if self.dataset == "math500" and method != "prm800k":
+                    raise ValueError("Matched replay requires PRM800K")
+                runtime.update(math_code_policy=math_code_policy.VERSION, original_math_code_policy=stamped,
+                               **matched_grader(self.dataset, runtime))
             selected_grades = self.dataset in SELECTED_GRADES and method != "math-verify"
             prior_grades = {}
             if saved["settings"].get("matched"):
@@ -942,20 +968,31 @@ class RunArtifacts:
                 prediction = row["summary"]["final_code"] if row else None
                 votes = attempts[-1]["votes"] if attempts else {"pre": [], "post": []}
                 history = dict(requires_fresh_inference=False)
+                verified = None
                 if row and profile:
-                    history, votes = inspect_history(task, row, limit=self.settings["format_retries"] + 1)
+                    history, votes = inspect_history(task, row, limit=self.settings["format_retries"] + 1,
+                                                     stamped=bool(stamped))
+                    if v2 and history["decisions"]:
+                        terminal = history["decisions"][-1]
+                        verified = terminal["prediction"], terminal["reason"]
                     if self.dataset in choice_policy.ANSWERS:
                         prediction = row.get("raw_response")
                 error = row["grade"].get("execution_error") if row else None
                 if error and self.dataset in ("natural-plan-meeting", "medxpertqa-text", "travelplanner-sole"):
                     prediction = ""
                 if any(history.get(k) for k in ("retry_path_changed", "gate_path_changed", "missing_evidence")):
-                    # A suppressed repair is not a submission under the new policy.
+                    if v2 and history["suppressed_repair"] and not history["missing_evidence"]:
+                        # No later reply is reachable. Keep the earlier grade
+                        # separate from both the original and comparative score.
+                        history["diagnostic_grade"] = grade_prediction(task, None, verified=verified)
+                        history["diagnostic_ordinal"] = terminal["ordinal"]
                     score = dict(valid_answer=None, correct=None, evaluation_status="incompatible_history")
+                elif v2 and not row:
+                    score = dict(valid_answer=None, correct=None, evaluation_status="missing_submission")
                 elif error and (profile or not selected_grades):
                     score = row["grade"]
                 else:
-                    score = grade_prediction(task, prediction, votes)
+                    score = grade_prediction(task, prediction, votes, verified=verified)
                 prior = prior_grades.get(key)
                 results.append({"item": selected[key], "submitted": bool(row), "grade": score,
                                 "grading_elapsed_s": time.perf_counter()-started,
@@ -964,7 +1001,7 @@ class RunArtifacts:
                                 "method_status": error or ("submitted" if row else "missing"),
                                 "summary": {"dataset": self.dataset, "format_retries": max(0, len(attempts) - 1),
                                             "vote_mode": task.get("vote_mode"),
-                                            "grader_method": method}})
+                                            "grader_method": method, **policy_binding(runtime)}})
             metrics = benchmark_metrics(results, len(tasks)) if results else None
             if sha256(source) != digest:
                 raise ValueError("Source journal changed during replay")
@@ -983,6 +1020,7 @@ class RunArtifacts:
                         item = entry["item"]
                         record = self.records[item["split"], item["task_id"]]
                         entry.update(grade_binding(record, release_hash, metric, report["code_sha256"]))
+                        entry.update(policy_binding(runtime))
                         if "choice_policy" in runtime:
                             entry["choice_policy"] = runtime["choice_policy"]
             if any(r["requires_fresh_inference"] or r.get("retry_path_changed") or r.get("missing_evidence")
@@ -1004,7 +1042,8 @@ class RunArtifacts:
             write_json(output, report)
             if self.dataset in PLUS_NAMES:
                 self.write_plus_reports(saved["settings"], saved["selected_items"], digest, replay=report)
-            if any(row["grade"].get("evaluation_error") for row in results):
+            if any(row["grade"].get("evaluation_error") or row.get("diagnostic_grade", {}).get("evaluation_error")
+                   for row in results):
                 raise RuntimeError(f"Unresolved evaluation error. Review the saved grades at {output}")
             print(f"Replayed {len(records)} submissions for {len(tasks)} selected tasks at {output}")
 
@@ -1039,6 +1078,19 @@ class RunArtifacts:
         source = self.journal_paths["tasks"]
         digest = sha256(source)
         path = self.file("grades.jsonl")
+        if self.settings.get("math_code_policy"):
+            from las_mbpp.validation_history import verify_attempts
+
+            # Read back the durable bytes, including nonterminal attempts, before
+            # handing any candidate to a checker (also on interrupted resumes).
+            with source.open("rb") as stream:
+                for record in self.records.values():
+                    if stream.readline() != journals.json_line(record):
+                        raise ValueError("Changed durable prediction")
+                    if not verify_attempts(record, limit=self.settings["format_retries"] + 1, stamped=True):
+                        raise ValueError("Missing sealed validation evidence")
+                if stream.read(1):
+                    raise ValueError("Unexpected extra submission")
         grades = self.saved_grades(pending, digest, repair=True)
         for key, task in pending.items():
             record = self.records[key]
@@ -1047,12 +1099,16 @@ class RunArtifacts:
                 sealed = record["output_attempts"][-1]
                 if record.get("artifact_hash", artifact_digest(sealed)) != artifact_digest(sealed):
                     raise ValueError("Invalid sealed prediction")
-                score = grade_prediction(task, record["summary"]["final_code"], sealed["votes"])
+                verified = None
+                if self.settings.get("math_code_policy"):
+                    verified = sealed["prediction"], sealed["output_format_error"]
+                score = grade_prediction(task, record["summary"]["final_code"], sealed["votes"], verified=verified)
                 row = dict(split=key[0], task_id=key[1], source_sha256=digest, signature=self.signature(),
                            score=self.redact(score), scoring_seconds=time.perf_counter() - started)
                 if task.get("matched"):
                     metric = self.settings["matched"]["rule"]["primary_metric"]
                     row.update(grade_binding(record, task["release_hash"], metric, self.provenance["code_sha256"]))
+                    row.update(policy_binding(self.settings))
                     if self.settings.get("choice_policy"):
                         row["choice_policy"] = self.settings["choice_policy"]
                     row.update(extracted_answer=score.get("parsed_prediction", sealed["prediction"]),

@@ -187,7 +187,10 @@ def plus_reports(run_id, settings, items, records, source_sha256, grades, replay
         model=settings["model"], las_model=settings.get("las_model"),
         method_variant=profile.get("method_variant"), condition=profile.get("condition", settings.get("model_assignment")),
         seed=profile.get("seed"), operating_point=profile.get("operating_point"),
-        revision=profile.get("rule", {}).get("revision"), parser_version=settings.get("adapter_sha256"),
+        revision=profile.get("rule", {}).get("revision"),
+        parser_version=runtime.get("code_sha256", settings.get("adapter_sha256")),
+        math_code_policy=runtime.get("math_code_policy"), original_math_code_policy=settings.get("math_code_policy"),
+        grader_version=runtime.get("grader_version"), sandbox=runtime.get("sandbox"),
         checkpoint={k: checkpoint[k] for k in ("condition", "seed", "sha256", "load_outcome") if k in checkpoint},
         source_sha256=source_sha256, grade_source="replay" if replay is not None else "original",
         original_grader_image=settings.get("grader_image"),
@@ -210,7 +213,9 @@ def plus_reports(run_id, settings, items, records, source_sha256, grades, replay
         base = augmented = None
         if not record:
             status = "missing"
-        elif entry.get("requires_fresh_inference"):
+        elif entry.get("missing_evidence"):
+            status = "missing_evidence"
+        elif entry.get("requires_fresh_inference") or entry.get("retry_path_changed"):
             status = "requires_fresh_inference"
         elif score.get("execution_error"):
             status = score["execution_error"]
@@ -226,7 +231,8 @@ def plus_reports(run_id, settings, items, records, source_sha256, grades, replay
                     or score["correct"] is not augmented):
                 raise ValueError("Inconsistent EvalPlus components")
         suites = score.get("suites", {})
-        common.update(status=status, base=suites.get("base"))
+        common.update(status=status, base=suites.get("base"), executed_sha256=score.get("executed_sha256"),
+                      raw_sha256=(record.get("output_attempts") or [{}])[-1].get("response_sha256"))
         rows["base"].append(dict(common, passed=base))
         rows["augmented"].append(dict(common, additional=suites.get("plus"), passed=augmented))
 
@@ -245,6 +251,13 @@ def plus_reports(run_id, settings, items, records, source_sha256, grades, replay
 def benchmark_metrics(records, planned):
     dataset = records[0]["summary"]["dataset"]
     grades = [r["grade"] for r in records]
+    v2 = records[0]["summary"].get("math_code_policy")
+    if v2:
+        # The operation was admitted. A provider failure is a terminal zero,
+        # while checker outages and incompatible histories remain unresolved.
+        grades = [dict(g, correct=False, valid_answer=False, evalplus_base_correct=False,
+                       suites={s: {"status": "not_run"} for s in ("base", "plus")})
+                  if g.get("execution_error") else g for g in grades]
     n = len(grades)
     ready = all(type(g.get("correct")) is bool for g in grades)
     valid = [g for g in grades if g.get("valid_answer")]
@@ -271,7 +284,8 @@ def benchmark_metrics(records, planned):
     score = "f1" if dataset == "masbench-reasoning" else "correct"
     result[key] = mean(score)
     result["primary_metric"] = key
-    complete = n == planned and all(row.get("method_status", "submitted") == "submitted" for row in records)
+    complete = n == planned and all(row.get("method_status", "submitted") == "submitted"
+                                    or v2 and row["grade"].get("execution_error") for row in records)
     result["complete_score"] = result[key] if complete else None
     if not ready:
         return result

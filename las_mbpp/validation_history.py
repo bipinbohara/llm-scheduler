@@ -3,7 +3,7 @@
 from copy import deepcopy
 from hashlib import sha256
 
-from las_mbpp import choice_policy, scoring
+from las_mbpp import choice_policy, math_code_policy, scoring
 
 
 def review_decision(task, raw, ordinal, retry_scheduled, *, ballot=False, limit=3):
@@ -23,7 +23,82 @@ def review_decision(task, raw, ordinal, retry_scheduled, *, ballot=False, limit=
                 prediction=prediction, reason=reason)
 
 
-def inspect_history(task, record, *, limit=3):
+def submitting_worker(rows):
+    # Follow a reused candidate all the way to the worker that produced it.
+    source = rows[-1]
+    if source["stage_name"] == "final_output_unit":
+        source = next(r for r in rows if (r["stage_name"], r["agent_name"]) ==
+                      (source["route_source_stage"], source["route_source_agent"]))
+    if source["stage_name"] == "consensus":
+        source = next(r for r in rows if r["stage_name"] == "debate_final"
+                      and r["agent_name"] == f"debate_agent_{source['selected_agent']}")
+    return source
+
+
+def verify_attempts(record, *, limit, stamped):
+    """Check the owner, raw input and sealed artifact before a private grade.
+
+    A legacy record may lack evidence. Contradictory evidence is corruption.
+    """
+    attempts = record["output_attempts"]
+    if not 1 <= len(attempts) <= limit:
+        raise ValueError("Invalid submission budget")
+    if not record.get("calls") or not record.get("stages"):
+        return False
+    calls = {c["call_id"]: c for c in record["calls"]}
+    if len(calls) != len(record["calls"]):
+        raise ValueError("Duplicate submission call")
+    parent = attempts[0].get("producer_call_id")
+    try:
+        selected = submitting_worker(record["stages"])
+    except (KeyError, StopIteration):
+        return False
+    if not selected.get("workflow_call_id") or not parent:
+        return False
+    if selected["workflow_call_id"] != parent:
+        raise ValueError("Submission does not belong to the selected worker")
+    previous = None
+    owner = None
+    for index, item in enumerate(attempts, 1):
+        call = calls.get(item.get("producer_call_id"))
+        if (not call or not isinstance(call.get("response"), str) or not call.get("response_sha256")
+                or "finish_reason" not in call or "repair_of" not in call):
+            return False
+        raw = call["response"]
+        checksum = sha256(raw.encode()).hexdigest()
+        identity = tuple(call.get(k) for k in ("agent_name", "assigned_model", "deployment_id", "slot_id"))
+        if not all(identity):
+            return False
+        owner = owner or identity
+        if (item["index"] != index or item["retry_scheduled"] is not (index < len(attempts))
+                or call["call_id"] not in item["call_ids"] or call["output_attempt"] != index
+                or call["repair_of"] != previous or identity != owner
+                or call["agent_name"] != selected["agent_name"] or call["assigned_model"] != selected["model"]
+                or (call["stage_name"] == "format_repair") != (index > 1)
+                or call["response_sha256"] != checksum):
+            raise ValueError("Inconsistent submission lineage or raw response")
+        if stamped:
+            valid = item["output_format_error"] is None
+            expected = dict(math_code_policy=math_code_policy.VERSION, operation_id=parent,
+                            predecessor=previous, remaining_allowance=limit - index, public_valid=valid,
+                            retry_eligible=not valid and not item["execution_error"],
+                            cause=attempts[index - 2]["output_format_error"] if index > 1 else "initial",
+                            validator_input=raw, validator_input_sha256=checksum, response_sha256=checksum,
+                            finish_reason=call["finish_reason"],
+                            artifact_sha256=sha256(item["prediction"].encode()).hexdigest() if valid else None)
+            if not expected.keys() <= item.keys():
+                return False
+            if any(item[k] != v for k, v in expected.items()):
+                raise ValueError("Inconsistent sealed validator input or artifact")
+        previous = call["call_id"]
+    if "raw_response" not in record:
+        return False
+    if record["raw_response"] != calls[previous]["response"]:
+        raise ValueError("Sealed response differs from the selected call")
+    return True
+
+
+def inspect_history(task, record, *, limit=3, stamped=False):
     """Reparse reachable calls. Keep the sealed vote set and original decisions intact."""
     attempts = record["output_attempts"]
     votes = deepcopy(attempts[-1]["votes"])
@@ -32,12 +107,23 @@ def inspect_history(task, record, *, limit=3):
                  additional_send_required=False, suppressed_repair=False)
     if not task.get("matched"):
         return flags, votes
+    v2 = math_code_policy.active(task)
+    if v2:
+        flags["decisions"] = []
+        if not verify_attempts(record, limit=limit, stamped=stamped):
+            flags["missing_evidence"] = True
+            return flags, votes
+        try:
+            math_code_policy.inspect_submission(math_code_policy.project(task), "")
+        except (ValueError, SyntaxError):
+            flags["missing_evidence"] = True
+            return flags, votes
     source = record.get("calls", [])
     calls = {c["call_id"]: c for c in source}
     if len(calls) != len(source):
         raise ValueError("Duplicate validation call")
     choice = task["dataset"] in choice_policy.TRACKS
-    public = {k: task[k] for k in ("dataset", "matched", "options", "function_name", "evalplus", "days")
+    public = {k: task[k] for k in ("dataset", "matched", "options", "function_name", "evalplus", "prompt_stub", "days")
               if k in task}
 
     def raw_call(identifier, item):
@@ -79,7 +165,11 @@ def inspect_history(task, record, *, limit=3):
             break
         decision = compare(call["response"], attempt["index"], attempt["retry_scheduled"],
                            attempt["prediction"], attempt["output_format_error"])
-        if not decision["retry_now"]:
+        if v2:
+            flags["decisions"].append(dict(ordinal=attempt["index"], **decision))
+            if stamped and (flags["public_decision_changed"] or flags["retry_path_changed"]):
+                raise ValueError("Sealed public decision differs from its recorded policy")
+        if not decision["retry_now"] or decision["retry_path_changed"]:
             break
 
     for phase, group in votes.items():
@@ -119,7 +209,8 @@ def inspect_history(task, record, *, limit=3):
     # A change to a validator seen by the gate or scheduler may change the route
     # even when the submitting operation would not send another request.
     stages = record.get("stages", [])
-    if not any(stage.get("gate_decision") for stage in stages):
+    routed = not v2 or record.get("execution", {}).get("selected_router_model")
+    if routed and not any(stage.get("gate_decision") for stage in stages):
         flags["missing_evidence"] = True
     for stage in stages:
         if not stage.get("gate_decision") or stage["stage_name"] == "consensus":
@@ -131,5 +222,6 @@ def inspect_history(task, record, *, limit=3):
         check = scoring.stage_check(public, call["response"], name)
         if check["code"] != stage["output_code"] or check["passed_all"] != stage["is_correct"]:
             flags["gate_path_changed"] = True
-    flags["requires_fresh_inference"] = flags["gate_path_changed"] or flags["additional_send_required"]
+    flags["requires_fresh_inference"] = (flags["gate_path_changed"] or flags["additional_send_required"]
+                                         or v2 and flags["suppressed_repair"])
     return flags, votes
