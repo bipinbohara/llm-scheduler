@@ -16,7 +16,9 @@ from las_mbpp.controls import cases
 from las_mbpp.local_models import LOCAL_MODELS, BindingError, LocalChatClient
 from las_mbpp.matched import (
     CONDITIONS,
+    GATE_REVISION,
     SCHEDULER,
+    VARIANTS,
     WORKER,
     deployments,
     digest,
@@ -162,9 +164,10 @@ def test_injected_cap_or_swapped_model(wire, monkeypatch):
 
 
 @pytest.mark.skipif(not REQ.exists(), reason="external frozen files")
-def test_frozen_cells(tmp_path):
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_frozen_cells(tmp_path, variant):
     for cohort, size in (("pilot", 224), ("study", 39072)):
-        report = matrix.plan(REQ, cohort)
+        report = matrix.plan(REQ, cohort, seed=17, variant=variant)
         cells = report["cells"]
         assert len({(c["track"], c["condition"]) for c in cells}) == len(cells) == 112
         assert report["planned"] == size
@@ -173,6 +176,12 @@ def test_frozen_cells(tmp_path):
         for c in cells:
             args = matrix.child_args(c, tmp_path, Path("checkpoint"))
             native = las.parse_args(args, c)
+            assert c["method_variant"] == report["method_variant"] == VARIANTS[variant]
+            assert native.untrained_gate == (variant == "untrained")
+            if native.untrained_gate:
+                assert "--gate_checkpoint_path" not in args
+                assert c["gate_seed"] == native.gate_seed == 17
+                assert c["gate_revision"] == GATE_REVISION
             assert native.max_tokens is native.las_max_tokens is None and native.format_retries == 2
             assert native.dataset == dataset_name(c["track"])
             assert native.limit_per_split == 0 and json.loads(native.task_ids) == c["ids"]
@@ -184,6 +193,10 @@ def test_frozen_cells(tmp_path):
         las.parse_args(args + ["--model_assignment", "homogeneous"], c)
     with pytest.raises(ValueError):
         las.parse_args(args + ["--task_ids", '["1","2"]'], c)
+    with pytest.raises(ValueError):
+        las.parse_args(args + ["--gate_seed", "42"], c)
+    with pytest.raises(ValueError):
+        las.parse_args(args, dict(c, method_variant=VARIANTS["trained" if native.untrained_gate else "untrained"]))
     assert matrix.create_campaign(tmp_path) != matrix.create_campaign(tmp_path)
 
 
@@ -626,7 +639,8 @@ def test_trained_gate_routes(wire, monkeypatch):
         assert (len(wire.sent) == 2) == exit_early
 
 
-def test_gate_strict_plumbing_and_window(tmp_path):
+@pytest.fixture
+def tiny_gate(tmp_path):
     torch = pytest.importorskip("torch")
     from transformers import (
         DistilBertConfig,
@@ -645,6 +659,13 @@ def test_gate_strict_plumbing_and_window(tmp_path):
         model.classifier.bias.copy_(torch.tensor([0.0, 3.0]))
     file = tmp_path / "fixture.pt"
     torch.save(model.state_dict(), file)
+    return file
+
+
+def test_gate_strict_plumbing_and_window(tmp_path, tiny_gate):
+    import torch
+
+    file = tiny_gate
     scorer = las.DistilBertPassrateScorer(model_name=str(tmp_path), checkpoint_path=file, max_length=512)
     score, tokens, _ = scorer.score(TAIL)
     assert tokens == 512 and score > 0.803
@@ -657,6 +678,137 @@ def test_gate_strict_plumbing_and_window(tmp_path):
     torch.save({}, file)
     with pytest.raises(RuntimeError, match="does not match"):
         las.DistilBertPassrateScorer(model_name=str(tmp_path), checkpoint_path=file, max_length=512)
+
+
+def test_seeded_gate_identity(tiny_gate):
+    def initialize(seed):
+        return las.DistilBertPassrateScorer(
+            model_name=str(tiny_gate.parent), checkpoint_path=None, max_length=512, seed=seed, revision=GATE_REVISION,
+        )
+
+    first = initialize(22)
+    again = initialize(22)
+    other = initialize(23)
+    assert first.checkpoint == again.checkpoint
+    assert first.score("def")[0] == again.score("def")[0]
+    assert first.checkpoint["state_sha256"] != other.checkpoint["state_sha256"]
+    assert first.checkpoint["tokenizer_sha256"] == other.checkpoint["tokenizer_sha256"]
+
+
+@pytest.mark.parametrize("options", [
+    ["pilot"], ["study"], ["resume", "--campaign", "missing"],
+    ["pilot", "--cohort", "study", "--authorize-local"],
+    ["study", "--cohort", "pilot", "--authorize-local"],
+    ["study", "--variant", "untrained", "--gate", "weights", "--authorize-local"],
+    ["study", "--gate-seed", "99", "--authorize-local"],
+    ["study", "--variant", "untrained", "--gate-seed", "-1", "--authorize-local"],
+])
+def test_dispatch_guards(options, monkeypatch, wire):
+    monkeypatch.setattr(matrix, "load_env_file", lambda: None)
+    monkeypatch.setenv("LAS_LOCAL_ONLY", "1")
+    with pytest.raises(SystemExit) as caught:
+        matrix.main([*options, "--requirements", str(REQ)])
+    assert caught.value.code == 2 and not wire.sent
+
+
+@pytest.mark.parametrize("cohort", ["pilot", "study"])
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_campaign_dispatch_resume_and_replay(cohort, variant, tiny_gate, monkeypatch, wire, tmp_path):
+    """Real tiny gate and journals. Restrict the grid and script every HTTP response."""
+    monkeypatch.setenv("LAS_LOCAL_ONLY", "1")
+    monkeypatch.setattr(matrix, "load_env_file", lambda: None)
+    monkeypatch.setattr(matrix, "CONDITIONS", ("original", "homogeneous-2"))
+    rule = dict(revision="fixture", assets_sha256="fixture", primary_metric="exact_decimal_accuracy")
+    contract = dict(tracks={"gsm8k": rule}, acceptance=dict(exposure_sensitivity_exclusions={}),
+                    supplied_subset_seed=1, reference_selection_seed=2)
+    selections = {name: {"gsm8k": [name + "-a", name + "-b"]} for name in ("pilot", "study")}
+    monkeypatch.setattr(matrix, "frozen", lambda _: (contract, selections))
+
+    def select(args, *unused):
+        return [[task_row(
+            key, "What is one plus one?", "2", split="test", dataset=args.dataset,
+            matched=True, source_id=key, observation_sha256=digest(key), release_hash="fixture",
+            debate_models=placement(dict.fromkeys("ABC", WORKER), args.matched["condition"]),
+        ) for key in json.loads(args.task_ids)]]
+
+    monkeypatch.setattr(matrix, "select_tasks", select)
+    monkeypatch.setattr(las, "select_tasks", select)
+    load_gate = las.get_or_create_gate_scorer
+
+    def local_gate(**options):
+        assert (options["checkpoint_path"] is None) == (variant == "untrained")
+        options["model_name"] = str(tiny_gate.parent)
+        return load_gate(**options)
+
+    monkeypatch.setattr(las, "get_or_create_gate_scorer", local_gate)
+    if variant == "trained":
+        monkeypatch.setattr(checkpoints, "verified_gate", lambda path: checkpoints.checkpoint_identity(path, 0))
+        source = ["--gate", str(tiny_gate)]
+    else:
+        monkeypatch.setattr(checkpoints, "verified_gate", lambda _: pytest.fail("Read trained checkpoint"))
+        source = ["--gate-seed", "22"]
+
+    def echo(payload, reply):
+        prompt = payload["messages"][-1]["content"]
+        if prompt.startswith("First code:"):
+            first, _, last, _ = prompt.splitlines()
+            reply["choices"][0]["message"]["content"] = first.split()[-1] + " " + last.split()[-1]
+
+    wire.edit_reply, wire.answer, wire.action = echo, "2", "early_exit"
+    original = las._run_task_pipeline_job
+    jobs = []
+
+    def interrupt(**kwargs):
+        if len(jobs) == 1:
+            raise KeyboardInterrupt
+        jobs.append(kwargs["task"]["task_id"])
+        return original(**kwargs)
+
+    parent = tmp_path / "runs"
+    common = ["--authorize-local", "--requirements", str(tmp_path)]
+    with monkeypatch.context() as m:
+        m.setattr(las, "_run_task_pipeline_job", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            matrix.main([cohort, "--root", str(parent), "--variant", variant, "--seed", "7", *source, *common])
+    root, = parent.iterdir()
+    manifest = root / "campaign.json"
+    saved = json.loads(manifest.read_text())
+    assert saved["status"] == "interrupted" and saved["cohort"] == cohort
+    assert saved["method_variant"] == VARIANTS[variant] and saved["seed"] == 7
+    assert saved["checkpoint"]["condition"] == variant + "_gate"
+    if variant == "untrained":
+        assert saved["checkpoint"]["seed"] == saved["gate_seed"] == 22
+    first, second = [matrix.cell_path(root, c) for c in saved["cells"]]
+    first_send = (first / "experiment.tasks.jsonl").read_bytes()
+    assert jobs == [cohort + "-a"]
+    count = len(wire.sent)
+    campaign = ["--campaign", str(root)]
+    resume = ["resume", *common, *campaign]
+    other = "trained" if variant == "untrained" else "untrained"
+    for options in (["--variant", other], ["--cohort", "study" if cohort == "pilot" else "pilot"],
+                    ["--gate-seed", "37"]):
+        with pytest.raises(SystemExit):
+            matrix.main([*resume, *options])
+    with pytest.raises(ValueError, match="provenance"):
+        matrix.main([*resume, "--seed", "8"])
+    assert len(wire.sent) == count
+    monkeypatch.setattr(las, "_GATE_SCORER_CACHE", {})
+    matrix.main(resume)
+    assert json.loads(manifest.read_text())["status"] == "finished"
+    assert (first / "experiment.router.pth").samefile(second / "experiment.router.pth")
+    assert (first / "experiment.tasks.jsonl").read_bytes().startswith(first_send)
+    assert len(analysis.read_rows(root / "probes.jsonl")) == 24
+    count = len(wire.sent)
+    matrix.main(["regrade", *campaign])
+    matrix.main(["aggregate", *campaign])
+    assert len(wire.sent) == count
+    rows = analysis.read_rows(root / "analysis/tasks.jsonl")
+    assert len(rows) == 4 and all(r["method_variant"] == VARIANTS[variant] and r["cohort"] == cohort for r in rows)
+    assert [r["source_id"] for r in rows] == selections[cohort]["gsm8k"] * 2
+    assert all(r["graded"] == 2 for r in json.loads((root / "analysis/summary.json").read_text())["cells"])
+    saved["cells"][0]["method_variant"] = VARIANTS[other]
+    with pytest.raises(ValueError, match="Mixed campaign"):
+        analysis.export(root, saved)
 
 
 def test_permanent_failed_votes_missing_roster_and_late_reply(wire, monkeypatch):

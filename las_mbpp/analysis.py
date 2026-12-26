@@ -11,7 +11,7 @@ from las_mbpp import choice_policy, journals, math_code_policy
 from las_mbpp.benchmarks import SELECTED_GRADES, dataset_name
 from las_mbpp.experiment_report import distribution
 from las_mbpp.local_models import unique_object
-from las_mbpp.matched import digest
+from las_mbpp.matched import check_campaign, digest
 from las_mbpp.releases import sha256
 from las_mbpp.run_artifacts import (
     atomic_write, check_grade_binding, grade_binding, run_signature, validate_saved_grade, write_json,
@@ -665,6 +665,12 @@ def reconstruct(path, cell, rates=None, allocations=None, *, preflight_release=N
         raise ValueError("Dataset or release differs from campaign")
     if config and any(profile.get(k) != v for k, v in cell.items()):
         raise ValueError("Cell configuration differs from campaign")
+    checkpoint = settings.get("checkpoint", {})
+    if config and cell.get("gate_sha256") and (
+        (checkpoint.get("state_sha256") or checkpoint.get("sha256")) != cell["gate_sha256"]
+        or checkpoint.get("seed") != cell.get("gate_seed")
+    ):
+        raise ValueError("Cell gate differs from campaign")
     if not config and source.exists() and source.stat().st_size:
         raise ValueError("Missing run metadata")
     run = config.get("run_id")
@@ -777,7 +783,8 @@ def reconstruct(path, cell, rates=None, allocations=None, *, preflight_release=N
             cell["seed"],
             cell["operating_point"],
         ]
-        task_key = digest(pair)
+        # Preserve the common pairing key across methods, but distinguish physical task records.
+        task_key = digest([cell.get("method_variant"), cell.get("gate_seed"), cell.get("cohort"), pair])
         for w in sends + gates:
             w.update(
                 task_key=task_key,
@@ -812,6 +819,10 @@ def reconstruct(path, cell, rates=None, allocations=None, *, preflight_release=N
         parent = (sample["start_monotonic_ns"] / 1e9, sample["finish_monotonic_ns"] / 1e9) if sample else None
         row = dict(
             run_id=run,
+            method_variant=cell.get("method_variant"),
+            cohort=cell.get("cohort"),
+            gate_seed=cell.get("gate_seed"),
+            gate_sha256=cell.get("gate_sha256"),
             source_id=key,
             evaluation_index=index,
             task_key=task_key,
@@ -895,6 +906,7 @@ def reconstruct(path, cell, rates=None, allocations=None, *, preflight_release=N
 
 
 def export(root, campaign, rates_path=None):
+    check_campaign(campaign)
     rates = json.loads(Path(rates_path).read_text(), object_pairs_hook=unique_object) if rates_path else None
     allocations = shared_charges(rates)
     if rates:
@@ -978,6 +990,10 @@ def export(root, campaign, rates_path=None):
             dict(
                 track=track,
                 condition=condition,
+                method_variant=rows[0]["method_variant"],
+                cohort=rows[0]["cohort"],
+                gate_seed=rows[0]["gate_seed"],
+                gate_sha256=rows[0]["gate_sha256"],
                 metric=rows[0]["metric"],
                 **primary,
                 sensitivity=sensitivity,
@@ -989,6 +1005,10 @@ def export(root, campaign, rates_path=None):
         )
     report = dict(
         experiment_id=campaign["experiment_id"],
+        cohort=campaign.get("cohort"),
+        method_variant=campaign.get("method_variant"),
+        seed=campaign.get("seed"),
+        gate_seed=campaign.get("gate_seed"),
         cells=summaries,
         chat=work_summary(work),
         classifier=measure([g["elapsed_s"] for g in gates], "seconds"),

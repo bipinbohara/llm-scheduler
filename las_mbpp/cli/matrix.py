@@ -1,4 +1,4 @@
-"""Matched local LAS campaigns. Deployment probes and pilot requests require explicit authorization."""
+"""Matched local LAS campaigns. Deployment probes and dispatch require explicit authorization."""
 
 import argparse
 import fcntl
@@ -14,7 +14,6 @@ from uuid import uuid4
 
 from las_mbpp import journals, math_code_policy
 from las_mbpp.benchmarks import PLUS_NAMES, dataset_name
-from las_mbpp.checkpoints import verified_gate
 from las_mbpp.config import DEFAULT_GATE_CHECKPOINT, DEFAULT_RESULTS_DIR, PROJECT_ROOT
 from las_mbpp.controls import validate_grader
 from las_mbpp.evaluation import grader_metadata, matched_grader
@@ -24,10 +23,13 @@ from las_mbpp.matched import (
     CONDITIONS,
     POOL,
     SCHEDULER,
+    VARIANTS,
     WORKER,
+    check_campaign,
     deployments,
     digest,
     frozen,
+    gate_profile,
     profile,
 )
 from las_mbpp.releases import sha256
@@ -78,13 +80,15 @@ def child_args(cell, path, checkpoint, resume=False, replay=False):
         dataset_name(cell["track"]),
         "--task_ids",
         json.dumps(cell["ids"]),
-        "--gate_checkpoint_path",
-        str(checkpoint),
         "--result_file",
         str(path / "experiment.json"),
         "--export_every",
         "100",
     ]
+    if cell.get("method_variant") == VARIANTS["untrained"]:
+        args += ["--untrained_gate", "--gate_seed", str(cell["gate_seed"])]
+    else:
+        args += ["--gate_checkpoint_path", str(checkpoint)]
     if cell["track"] == "math500":
         args += ["--math_grader", "prm800k"]
     if cell["track"].startswith("hiddenbench"):
@@ -96,16 +100,19 @@ def child_args(cell, path, checkpoint, resume=False, replay=False):
     return args
 
 
-def plan(directory, cohort, seed=1234, point="native"):
+def plan(directory, cohort, seed=1234, point="native", *, variant="trained", gate_seed=None):
     contract, ids = frozen(directory)
     cells = [
-        profile(contract, cohort, track, selection, condition, seed, point)
+        profile(contract, cohort, track, selection, condition, seed, point, variant=variant, gate_seed=gate_seed)
         for track, selection in ids[cohort].items()
         for condition in CONDITIONS
     ]
     return dict(
         **lineage(),
+        **gate_profile(variant, seed, gate_seed),
         cohort=cohort,
+        seed=seed,
+        operating_point=point,
         planned=sum(len(c["ids"]) for c in cells),
         rows_per_condition=sum(map(len, ids[cohort].values())),
         cells=cells,
@@ -206,17 +213,15 @@ def preflight(report, checkpoint, root=DEFAULT_RESULTS_DIR):
         failures.append(f"deployments: {type(exc).__name__}")
         report["deployment_status"] = "blocked"
     try:
-        verified_gate(checkpoint)
-        scorer = las.get_or_create_gate_scorer(
-            model_name=las.DEFAULT_GATE_MODEL_NAME, checkpoint_path=checkpoint, max_length=512
-        )
-        if scorer.checkpoint["load_outcome"] != "strict_load_succeeded":
-            raise ValueError("Gate did not load")
+        scorer = las.matched_gate(report, checkpoint)
         report.update(
-            gate_status="strict load and forward",
+            gate_status="seeded initialization and forward" if report.get("method_variant") == VARIANTS["untrained"]
+            else "strict load and forward",
             checkpoint=scorer.checkpoint,
             gate_probe=gate_probe(las, scorer),
         )
+        for cell in report["cells"]:
+            cell["gate_sha256"] = scorer.checkpoint.get("state_sha256") or scorer.checkpoint["sha256"]
     except (OSError, ValueError, RuntimeError, ImportError) as exc:
         failures.append(f"gate: {exc}")
         report["gate_status"] = "blocked"
@@ -286,6 +291,7 @@ def probe_deployments(report, registry, journal=None):
 def execute(report, root, checkpoint, replay=False):
     from las_mbpp.workflows import mbpp_las_distilbert as las
 
+    check_campaign(report)
     replay_failures = []
     snapshots = {}
     for cell in report["cells"]:
@@ -329,17 +335,19 @@ def reconcile(root, campaign, path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["plan", "preflight", "pilot", "resume", "regrade", "aggregate", "reconcile"])
+    parser.add_argument("action", choices=["plan", "preflight", "pilot", "study", "resume", "regrade", "aggregate", "reconcile"])
     parser.add_argument("--receipt", type=Path, help="Protected JSON evidence of confirmed non-execution")
     parser.add_argument("--requirements", type=Path)
-    parser.add_argument("--cohort", choices=["pilot", "study"], default="pilot")
-    parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--operating-point", default="native")
+    parser.add_argument("--cohort", choices=["pilot", "study"], help="Defaults to pilot for plan and preflight")
+    parser.add_argument("--variant", choices=VARIANTS, help="Defaults to trained for new campaigns")
+    parser.add_argument("--seed", type=int, help="Comparison seed block (default 1234)")
+    parser.add_argument("--gate-seed", type=int, help="Untrained head initialization (defaults to --seed)")
+    parser.add_argument("--operating-point")
     parser.add_argument("--root", type=Path, default=DEFAULT_RESULTS_DIR)
     parser.add_argument("--campaign", type=Path)
-    parser.add_argument("--gate", type=Path, default=DEFAULT_GATE_CHECKPOINT)
+    parser.add_argument("--gate", type=Path, help="Pinned checkpoint for the trained variant only")
     parser.add_argument("--authorize-local", action="store_true",
-                        help="Permit deployment probes during preflight, or probes and pilot work on pilot/resume")
+                        help="Permit deployment probes on preflight, or probes and inference on pilot, study or resume")
     parser.add_argument("--rates", type=Path)
     parser.add_argument(
         "--hidden-limits",
@@ -347,25 +355,36 @@ def main(argv=None):
         help="Optional JSON declaration with seconds, cost, unit and valuation version",
     )
     args = parser.parse_args(argv)
-    if args.action in ("preflight", "pilot", "resume"):
-        load_env_file()
-    os.environ.update(LAS_OFFLINE="1", HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", LAS_LOCAL_ONLY="1")
-    os.environ.setdefault("LAS_WORKER_ATTEMPTS", "3")
     action = args.action
-    if action in ("pilot", "resume") and (not args.authorize_local or args.cohort != "pilot"):
-        parser.error("Only an explicitly authorized development pilot can dispatch")
+    if action in ("pilot", "study", "resume") and not args.authorize_local:
+        parser.error("Dispatch requires --authorize-local")
+    if action in ("pilot", "study") and args.cohort and args.cohort != action:
+        parser.error("Dispatch action and --cohort must agree")
     offline = ("aggregate", "regrade", "reconcile")
     if (action == "reconcile") != bool(args.receipt):
         parser.error("--receipt is required only for reconcile")
-    if (action in offline or action == "resume") and not args.campaign:
-        parser.error("--campaign required")
+    if (action in offline or action == "resume") != bool(args.campaign):
+        parser.error("--campaign is required only for resume, regrade, aggregate or reconcile")
     if action not in offline and not args.requirements:
         parser.error("--requirements required")
-    if action in offline or action == "resume":
+    if action in ("preflight", "pilot", "study", "resume"):
+        load_env_file()
+    os.environ.update(LAS_OFFLINE="1", HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", LAS_LOCAL_ONLY="1")
+    os.environ.setdefault("LAS_WORKER_ATTEMPTS", "3")
+    saved = {}
+    if args.campaign:
         root = args.campaign.resolve(strict=True)
-        saved = json.loads((root / "campaign.json").read_text())
+        saved = json.loads((root / "campaign.json").read_text(), object_pairs_hook=unique_object)
         if saved["experiment_id"] != root.name:
             raise ValueError("Campaign identity differs")
+        if args.cohort and args.cohort != saved.get("cohort"):
+            parser.error("Campaign cohort differs")
+        if args.variant and VARIANTS[args.variant] != saved.get("method_variant", VARIANTS["trained"]):
+            parser.error("Campaign variant differs")
+        if args.gate_seed is not None and args.gate_seed != saved.get("gate_seed"):
+            parser.error("Campaign gate seed differs")
+        if args.gate and saved.get("method_variant") == VARIANTS["untrained"]:
+            parser.error("--gate cannot be used with an untrained campaign")
         if action in offline:
             from las_mbpp.analysis import export
 
@@ -376,7 +395,20 @@ def main(argv=None):
                 if action == "aggregate":
                     return export(root, saved, args.rates)
                 return execute(saved, root, args.gate, replay=True)
-    report = plan(args.requirements, args.cohort, args.seed, args.operating_point)
+    cohort = action if action in ("pilot", "study") else args.cohort or saved.get("cohort", "pilot")
+    variant = args.variant or ("untrained" if saved.get("method_variant") == VARIANTS["untrained"] else "trained")
+    if variant == "untrained" and args.gate:
+        parser.error("--gate cannot be used with --variant untrained")
+    if variant == "trained":
+        args.gate = args.gate or Path(saved.get("checkpoint", {}).get("path", DEFAULT_GATE_CHECKPOINT))
+    seed = args.seed if args.seed is not None else saved.get("seed", 1234)
+    point = args.operating_point or saved.get("operating_point", "native")
+    gate_seed = args.gate_seed if args.gate_seed is not None else saved.get("gate_seed")
+    try:
+        gate_profile(variant, seed, gate_seed)
+    except ValueError as exc:
+        parser.error(str(exc))
+    report = plan(args.requirements, cohort, seed, point, variant=variant, gate_seed=gate_seed)
     if args.hidden_limits:
         limits = json.loads(args.hidden_limits.read_text())
         if (
@@ -390,6 +422,8 @@ def main(argv=None):
         ):
             parser.error("Invalid HiddenBench declaration")
         report["hidden_limits"] = limits
+    elif "hidden_limits" in saved:
+        report["hidden_limits"] = saved["hidden_limits"]
     if action == "plan":
         print(json.dumps(report))
         return
@@ -399,19 +433,24 @@ def main(argv=None):
             probe_deployments(report, registry)
         print(json.dumps(report))
         return 1 if report["blocked_cells"] else 0
-    if report["blocked_cells"] == len(report["cells"]):
-        raise RuntimeError("Pilot blocked. Review offline preflight.")
+    if report["blocked_cells"] and (cohort == "study" or report["blocked_cells"] == len(report["cells"])):
+        raise RuntimeError(f"{cohort} blocked. Review offline preflight.")
     if report["blocked_cells"]:
         print(f"Partial pilot only: {report['blocked_cells']} cells blocked before admission", file=sys.stderr)
-    if action == "pilot":
+    if action in ("pilot", "study"):
         root = create_campaign(args.root.resolve())
+    print(f"Campaign directory: {root}", flush=True)
     with journals.open_writer_lock(root / ".campaign.lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if action == "resume":
+            if json.loads((root / "campaign.json").read_text(), object_pairs_hook=unique_object) != saved:
+                raise ValueError("Campaign changed during preflight")
             if saved.get("hidden_limits") != report.get("hidden_limits"):
                 raise ValueError("HiddenBench declaration changed")
-            for key in ("cells", "source_hash", "commit", "branch", "deployments", "checkpoint", "tracks"):
-                if saved[key] != report[key]:
+            for key in ("cohort", "method_variant", "seed", "gate_seed", "gate_revision", "operating_point",
+                        "selection_sha256", "planned", "rows_per_condition", "cells", "source_hash", "commit",
+                        "branch", "deployments", "checkpoint", "tracks"):
+                if saved.get(key) != report.get(key):
                     raise ValueError(f"Campaign provenance changed: {key}")
             report = saved
         else:
@@ -420,7 +459,14 @@ def main(argv=None):
         # Probes are setup work, never charged to benchmark invocations.
         if not probe_deployments(report, registry, root / "probes.jsonl"):
             raise RuntimeError("Deployment probe failed. Review probes.jsonl before admission.")
-        execute(report, root, args.gate)
+        report.update(status="running", ended_at=None)
+        write_json(root / "campaign.json", report)
+        try:
+            execute(report, root, args.gate)
+        except (Exception, KeyboardInterrupt):
+            report.update(status="interrupted", interrupted_at=now())
+            write_json(root / "campaign.json", report)
+            raise
         report["ended_at"] = now()
         report["status"] = "partial" if report["blocked_cells"] else "finished"
         write_json(root / "campaign.json", report)

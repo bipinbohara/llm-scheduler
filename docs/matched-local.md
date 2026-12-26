@@ -4,6 +4,17 @@ Use `python -m las_mbpp.cli.matrix` for the `las-text-only-v1.2-three-v1` compar
 
 `scripts/run_pilot.sh` retains the separate 12-track sampled pilot, its workbook checks and its legacy 4,096-token defaults. The matched CLI uses 14 tracks, requires the frozen selections, sends uncapped chat requests and has no workbook dependency. Both use the native debate assignments and share identical gate snapshots across cells within a run.
 
+## Choose one gate per campaign
+
+| Option | Gate | Recorded method |
+|---|---|---|
+| `--variant trained --gate "$GATE"` (default variant) | The original strictly verified LAS checkpoint | `trained-las-text-only` |
+| `--variant untrained --gate-seed 1234` | Pretrained DistilBERT with freshly initialized pre-classifier and classifier layers | `untrained-las-text-only` |
+
+Both variants use the same frozen task order, worker placements, uncapped requests, 512-token classifier input window, native threshold, scheduler, retry limits and scoring policies. The untrained variant is a separate ablation. It does no training and reads no trained LAS checkpoint. A missing trained checkpoint never triggers a switch to untrained.
+
+For the untrained variant cache the tokenizer and base model at `distilbert-base-uncased` revision `12040accade4e8a0f71eabdb258fecc2e7e948be` before going offline. The head seed defaults to the comparison block `--seed` (1234 by default). Set `--gate-seed` to vary initialization independently. The campaign records the seed, base revision, tokenizer hash and initialized tensor hash. The native per-cell weight snapshot has a separate file hash. Keep the entire campaign directory together when moving or backing it up.
+
 ## Setup
 
 Use Python 3.12 and a prepared copy of the pinned releases, including the two PRM800K files. The following commands assume the directory layout used during development. Point the two paths to equivalent read-only copies on another host.
@@ -20,7 +31,7 @@ export GATE="$PWD/artifacts/gate/best_model_state.pt"
 umask 077
 ```
 
-Provide the full gate payload separately if the checkout has only the pointer. Set `GATE` to that file. Its required length is 267,862,925 bytes and SHA-256 is `048d96c3f550deae2f3b1ce2a65fa9129de361ac16ab8877eb8ac6fef6c4024d`. Cache the tokenizer and two-label base model for `distilbert-base-uncased` before offline use. Preflight checks the digest, strict load, forward pass and native threshold decision. It uses a local fixture if the gate requests a scheduler decision. Training overlap and transfer to each non-code track remain unknown.
+For the trained variant, provide the full gate payload separately if the checkout has only the pointer. Set `GATE` to that file. Its required length is 267,862,925 bytes and SHA-256 is `048d96c3f550deae2f3b1ce2a65fa9129de361ac16ab8877eb8ac6fef6c4024d`. Cache the tokenizer and two-label base model for `distilbert-base-uncased` before offline use. Preflight checks the digest, strict load, forward pass and native threshold decision. It uses a local fixture if the gate requests a scheduler decision. Training overlap and transfer to each non-code track remain unknown.
 
 The [upstream Git LFS file](https://github.com/YoshuaDavy/LLM-as-Scheduler/blob/2cb8183c4f0688758859384e8cda0f652f17b010/artifacts/gate/best_model_state.pt) has the same pinned object ID. If the fork lacks the object, use the upstream file download during asset preparation. Store the payload outside version control and keep the pointer intact. The tested base and tokenizer revision was `12040accade4e8a0f71eabdb258fecc2e7e948be`. Set `HF_HOME` to the prepared cache if it is outside the default location.
 
@@ -59,35 +70,68 @@ LAS_TEST_TRAINED_GATE="$GATE" python -m pytest -q
 
 ### Model deployments
 
-For local deployment supply the six environment prefixes in `las_mbpp/local_models.py` with suffix `_BASE_URL` and optional `_API_KEY`. Alternatively set `LAS_WORKERS` to a protected JSON file mapping six unique aliases to objects with `model` (the exact full ID), `base_url` (private IP literal including the API prefix), and optionally `api_key_env`, `revision`, `template_sha256`, `precision`, `context`, `enforced_limit` and `load` (a description of concurrent server load). Never put keys in URLs. The deployment ID hashes the endpoint, model and declared metadata. Model echo checks cannot authenticate a server's weights.
+Use the Git-ignored `.env` file or exported variables for private addresses and optional `_API_KEY` values. Each base URL needs a private or loopback IP literal and the API prefix, usually `/v1`. Existing shell values take precedence over `.env`.
+
+| Tier | Exact served model | Environment variable |
+|---|---|---|
+| 0 | `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8` | `NEMOTRON_NANO_BASE_URL` |
+| 0 | `openai/gpt-oss-20b` | `GPT_OSS_20B_BASE_URL` |
+| 0 | `Qwen/Qwen3.5-35B-A3B-FP8` | `QWEN_35B_BASE_URL` |
+| 1 | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8` | `NEMOTRON_SUPER_BASE_URL` |
+| 1 | `openai/gpt-oss-120b` | `GPT_OSS_120B_BASE_URL` |
+| 1 | `Qwen/Qwen3.5-122B-A10B-FP8` | `QWEN_122B_BASE_URL` |
+
+Original uses the 20B worker. The 120B scheduler stays fixed across all eight placement conditions.
+
+Alternatively set `LAS_WORKERS` to a protected JSON file mapping six unique aliases to objects with `model` (the exact full ID), `base_url` (private IP literal including the API prefix), and optionally `api_key_env`, `revision`, `template_sha256`, `precision`, `context`, `enforced_limit` and `load` (a description of concurrent server load). Never put keys in URLs. The deployment ID hashes the endpoint, model and declared metadata. Model echo checks cannot authenticate a server's weights.
 
 ## Offline preparation
 
 ```bash
+# Bash. Select one configuration for the commands below.
+gate=(--variant untrained --gate-seed 1234)
+# For the trained reference instead, use the following assignment.
+# gate=(--variant trained --gate "$GATE")
+
 out=$(mktemp -d)
 mkdir -p results
-pilot_root=$(mktemp -d "$PWD/results/las-pilot.XXXXXXXX")
-python -m las_mbpp.cli.matrix plan --requirements "$R" --cohort pilot > "$out/pilot-plan.json"
-python -m las_mbpp.cli.matrix plan --requirements "$R" --cohort study > "$out/study-plan.json"
-python -m las_mbpp.cli.matrix preflight --requirements "$R" --gate "$GATE" --root "$pilot_root" --cohort pilot > "$out/pilot-check.json"
-python -m las_mbpp.cli.matrix preflight --requirements "$R" --gate "$GATE" --cohort study > "$out/study-check.json"
+root=$(mktemp -d "$PWD/results/las.XXXXXXXX")
+for cohort in pilot study; do
+  python -m las_mbpp.cli.matrix plan --requirements "$R" --cohort "$cohort" "${gate[@]}" > "$out/$cohort-plan.json"
+  python -m las_mbpp.cli.matrix preflight --requirements "$R" --cohort "$cohort" "${gate[@]}" --root "$root" > "$out/$cohort-check.json"
+done
 ```
 
 Preflight exits 1 with a JSON report when cells are blocked. Set `--root` to the intended storage location. Preflight creates the root if needed and verifies writing, syncing and exclusive locking in a temporary child. It also checks each child configuration, loads the selected release once per track, checks synthetic graders and runs local gate checks. These commands make no endpoint requests.
 
-The 112 cells have 224 pilot or 39,072 study keys. Study support here covers preparation only. The five exposed study IDs remain primary. Paired sensitivity excludes Meeting 2 and 4, Trip 0 and 1 and TravelPlanner test 1, giving 4,879 per condition at complete coverage.
+Each variant has 112 cells with 224 pilot or 39,072 study keys. The five exposed study IDs remain primary. Paired sensitivity excludes Meeting 2 and 4, Trip 0 and 1 and TravelPlanner test 1, giving 4,879 per condition at complete coverage.
 
 The contract and the two selection files are externally pinned. `las_mbpp/projections.json` is an additional local regression fixture derived from verified native bytes for both ordered maps. It binds the typed source and native IDs, split, release hash, exact public text, ordered options, owner observations, entry point, roster and protected reference digest. The five supplied normalized prompt hashes and study quotas are verified separately. Native source file pins and cross-project asset-manifest digests use different encodings. Never rebuild these checks by resampling. Inspect differences against the original release before versioning a change.
 
 ## Only after separate live authorization
 
-For deployment checks without task admission, add `--authorize-local` to preflight. This contacts all six configured deployments even if an independent grader or gate check failed. Pilot and resume always repeat these probes before benchmark work. Each deployment receives a short identity check and, if successful, a prompt containing 4,096 filler words between two random codes. The reply must reproduce both codes in order. An unsuccessful probe blocks admission. Probe logs retain model IDs, deployment identity, declared context, effective timeout, prompt size and reported usage separately from scored requests. Missing metadata stays unknown. Successful boundary recall tests one prompt size and cannot establish the maximum server context.
+For deployment checks without task admission, add `--authorize-local` to preflight. This contacts all six configured deployments even if an independent grader or gate check failed. Pilot, study and resume always repeat these probes before benchmark work. Each deployment receives a short identity check and, if successful, a prompt containing 4,096 filler words between two random codes. The reply must reproduce both codes in order. An unsuccessful probe blocks admission. Probe logs retain model IDs, deployment identity, declared context, effective timeout, prompt size and reported usage separately from scored requests. Missing metadata stays unknown. Successful boundary recall tests one prompt size and cannot establish the maximum server context.
 
 The following pilot command probes each local deployment, then dispatches the frozen two IDs per track and condition. It creates a unique protected UTC campaign directory. A track-specific setup failure excludes only the blocked cells and produces a partial campaign. A common gate or pool failure blocks the whole pilot. Do not run this command during offline development.
 
 ```bash
-python -m las_mbpp.cli.matrix pilot --authorize-local --requirements "$R" --gate "$GATE" --root "$pilot_root"
-campaign=$(find "$pilot_root" -mindepth 1 -maxdepth 1 -type d -print -quit)
+python -m las_mbpp.cli.matrix pilot --requirements "$R" "${gate[@]}" --root "$root" --authorize-local
+```
+
+### Full study
+
+Run this separate action only when ready to dispatch the 39,072 study keys for the chosen variant. Review the pilot first, including missing outcomes, incorrect assignments, unreconciled work and usage coverage. A study requires all 112 cells to pass setup. Any blocked cell stops study dispatch before probes. A pilot cannot be promoted to a study by changing `--cohort`.
+
+```bash
+python -m las_mbpp.cli.matrix study --requirements "$R" "${gate[@]}" --root "$root" --authorize-local
+```
+
+### Resume either cohort
+
+Set `campaign` to the printed campaign directory containing `campaign.json`. Resume restores the cohort, variant, seed block, gate initialization or trained checkpoint path, operating point and declared HiddenBench limits. It rechecks source, deployment fingerprints, assets and ordered cell definitions before contacting servers. A conflicting variant, seed or cohort is rejected. Use the same checkout and assets. Run a new campaign to change these settings.
+
+```bash
+campaign=/absolute/path/to/the/printed/campaign
 ```
 
 After interruption, use the original campaign path and settings. Resume repeats setup probes and can send new requests. Completed tasks are skipped. The writer repairs torn journal tails and retains the discarded bytes. A bare reservation, a lost reply, a write timeout or a remote protocol failure leaves delivery uncertain. Inspect `pending_work` in the offline export and the original `work_reserved` and `http_result` events. Check the server's request records. If execution occurred or remains unknown, keep the operation paused. Never infer non-execution from a missing reply.
@@ -101,7 +145,7 @@ python -m las_mbpp.cli.matrix reconcile --campaign "$campaign" --receipt "$prote
 Resume with the remaining allowance. A confirmed non-execution at ordinal three ends in failure with no fourth send.
 
 ```bash
-python -m las_mbpp.cli.matrix resume --authorize-local --requirements "$R" --gate "$GATE" --campaign "$campaign"
+python -m las_mbpp.cli.matrix resume --authorize-local --requirements "$R" --campaign "$campaign"
 ```
 
 Regrade and rebuild locally without inference. Replay preserves previous versions by digest. Supply the original pinned assets and data root. A changed score alone can use replay. Check the public validation history before using regraded results in a comparison.
@@ -165,7 +209,7 @@ For each MBPP+ and HumanEval+ cell, see the [paired pass@1 reports](results.md#c
 | Generation and send | `llm_call.call.call_id`, then `work_reserved` and `http_result` joined by `work_id`. Wrapper spans record headers. `send_seconds` includes the body or failure | `requests.jsonl` and `rollups.jsonl` grouped from distinct sends |
 | Submission and grade | `experiment.tasks.jsonl.output_attempts[-1]` with `prediction`, `votes`, producer call and artifact hash. `experiment.grades.jsonl.score` contains private components and parsed prediction, or use the linked version in `experiment.replay.json.grades[]` | `tasks.jsonl` links protected predictions, components and references and records primary score and grading time |
 
-The pair key uses release revision, track, typed source ID, resolved condition, seed block and operating point. MASRouter-v2's untrained pilot calls Original `heterogeneous` and reserves a distinct FinalRefer in its fully heterogeneous arm. Trained EvoRouter uses `heterogeneous` for distinct placement and keeps its coordinator outside that intervention. Match slot and controller scope before comparing. A different history or topology is a whole-system contrast.
+The task key distinguishes cohort, method variant and head seed. The pair key uses release revision, track, typed source ID, resolved condition, seed block and operating point. MASRouter-v2's untrained pilot calls Original `heterogeneous` and reserves a distinct FinalRefer in its fully heterogeneous arm. Trained EvoRouter uses `heterogeneous` for distinct placement and keeps its coordinator outside that intervention. Match slot and controller scope before comparing. A different history or topology is a whole-system contrast.
 
 | Source | Physical ID | Input | Raw output | Raw total |
 |---|---|---|---|---|
@@ -205,4 +249,4 @@ Use `analysis/summary.json` to find `cost_issues` for the campaign or a cell. Ea
 
 An optional `shared_charges` array in the same file assigns exclusive batch charges. Each entry has a unique `charge_id`, a single `deployment_id`, a nonnegative `amount` and a `shares` object mapping recorded chat work IDs to fractions totaling one. These charges replace individual token fees for the listed sends. Unknown work, deployment mismatches, duplicate charges and overlapping assignments fail aggregation. Chat rollups and classifier work remain separate. Task and campaign costs include both. Other valuation formulas and GPU attribution need separate evidence.
 
-To predeclare inclusive Hidden limits, pass the same `--hidden-limits /absolute/path/limits.json` on pilot and resume with `seconds`, `cost`, `unit` and `version`. Incomplete latency, valuation or grades withhold constrained accuracy.
+To predeclare inclusive Hidden limits, pass `--hidden-limits /absolute/path/limits.json` when starting a pilot or study with `seconds`, `cost`, `unit` and `version`. Incomplete latency, valuation or grades withhold constrained accuracy.

@@ -404,6 +404,15 @@ class AgentHistoryTracker:
                 self._correct_sum[agent_name] = float(self._correct_sum.get(agent_name, 0.0) + 1.0)
 
 
+def _state_digest(state_dict):
+    """Hash the effective tensors independently of torch archive names and timestamps."""
+    digest = hashlib.sha256()
+    for name, tensor in sorted(state_dict.items()):
+        digest.update(json.dumps([name, str(tensor.dtype), list(tensor.shape)]).encode())
+        digest.update(tensor.detach().cpu().contiguous().numpy().tobytes())
+    return digest.hexdigest()
+
+
 class DistilBertPassrateScorer:
     def __init__(
         self,
@@ -412,6 +421,7 @@ class DistilBertPassrateScorer:
         checkpoint_path: Path | None,
         max_length: int,
         seed: int = 0,
+        revision: str | None = None,
     ) -> None:
         if torch is None or AutoTokenizer is None or AutoModelForSequenceClassification is None:
             raise RuntimeError(
@@ -429,9 +439,13 @@ class DistilBertPassrateScorer:
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed)
             try:
-                self._tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
-                self._model = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=2)
+                source = dict(revision=revision, local_files_only=True) if revision else {}
+                self._tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True, **source)
+                self._model = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=2, **source)
                 if checkpoint_path is None:
+                    # Base model loading may consume RNG draws before initializing the head.
+                    if revision:
+                        torch.manual_seed(seed)
                     self._model.pre_classifier.apply(self._model._init_weights)
                     self._model.classifier.apply(self._model._init_weights)
             except (OSError, ValueError, ImportError) as exc:
@@ -442,6 +456,12 @@ class DistilBertPassrateScorer:
             except (RuntimeError, TypeError, ValueError) as exc:
                 raise RuntimeError(f"Gate checkpoint {checkpoint_path} does not match the two-label {model_name} model.") from exc
             self.checkpoint["load_outcome"] = "strict_load_succeeded"
+        elif revision:
+            self.checkpoint.update(
+                base_revision=revision,
+                tokenizer_sha256=hashlib.sha256(self._tokenizer.backend_tokenizer.to_str().encode()).hexdigest(),
+                state_sha256=_state_digest(self._model.state_dict()),
+            )
         self._model.to(self._device)
         self._model.eval()
         self._max_length = int(max_length)
@@ -472,7 +492,7 @@ class DistilBertPassrateScorer:
         return prob, int(input_tokens), latency
 
 
-_GATE_SCORER_CACHE: Dict[Tuple[str, str, int], DistilBertPassrateScorer] = {}
+_GATE_SCORER_CACHE: Dict[Tuple[str, str, int, str | None], DistilBertPassrateScorer] = {}
 _GATE_SCORER_CACHE_LOCK = threading.Lock()
 
 
@@ -482,10 +502,11 @@ def get_or_create_gate_scorer(
     checkpoint_path: Path | None,
     max_length: int,
     seed: int = 0,
+    revision: str | None = None,
 ) -> DistilBertPassrateScorer:
     identity = checkpoint_identity(checkpoint_path, seed)
     origin = identity.get("sha256") or f"untrained:{seed}"
-    key = (model_name, origin, int(max_length))
+    key = (model_name, origin, int(max_length), revision)
     with _GATE_SCORER_CACHE_LOCK:
         scorer = _GATE_SCORER_CACHE.get(key)
         if scorer is not None:
@@ -495,9 +516,40 @@ def get_or_create_gate_scorer(
             checkpoint_path=checkpoint_path,
             max_length=max_length,
             seed=seed,
+            revision=revision,
         )
         _GATE_SCORER_CACHE[key] = scorer
         return scorer
+
+
+def matched_gate(profile, checkpoint):
+    """Use the same verified gate during preflight and every matched child run."""
+    from las_mbpp.checkpoints import verified_gate
+    from las_mbpp.matched import GATE_REVISION, VARIANTS
+
+    if profile.get("method_variant") == VARIANTS["untrained"]:
+        seed = profile["gate_seed"]
+        scorer = get_or_create_gate_scorer(
+            model_name=DEFAULT_GATE_MODEL_NAME, checkpoint_path=None, max_length=512,
+            seed=seed, revision=GATE_REVISION,
+        )
+        identity = scorer.checkpoint
+        expected = dict(checkpoint_identity(None, seed), base_revision=GATE_REVISION)
+        if (any(identity.get(k) != v for k, v in expected.items())
+                or not identity.get("state_sha256") or not identity.get("tokenizer_sha256")):
+            raise ValueError("Unverified untrained gate")
+        fingerprint = identity["state_sha256"]
+    else:
+        fingerprint = verified_gate(checkpoint)["sha256"]
+        scorer = get_or_create_gate_scorer(
+            model_name=DEFAULT_GATE_MODEL_NAME, checkpoint_path=checkpoint, max_length=512
+        )
+        if (scorer.checkpoint.get("load_outcome") != "strict_load_succeeded"
+                or scorer.checkpoint.get("sha256") != fingerprint):
+            raise ValueError("Unverified trained gate")
+    if profile.get("gate_sha256", fingerprint) != fingerprint:
+        raise ValueError("Gate weights differ from preflight")
+    return scorer
 
 
 def _build_las_prompt(
@@ -2397,9 +2449,6 @@ def main(argv=None, matched=None, *, snapshots=None) -> None:
     args = parse_args(argv, matched)
     if matched:
         from las_mbpp.matched import deployments
-        from las_mbpp.checkpoints import verified_gate
-        if not args.grade_only:
-            verified_gate(args.gate_checkpoint_path)
     raw_splits = args.splits or ("train,test" if args.dataset == "mbpp" else "test")
     splits = list(dict.fromkeys(s.strip() for s in raw_splits.split(",") if s.strip()))
     if not splits:
@@ -2473,7 +2522,7 @@ def main(argv=None, matched=None, *, snapshots=None) -> None:
         )
         run.log("Initializing generation providers and LAS gate")
         worker, router = worker_factory(), router_factory()
-        gate_scorer = get_or_create_gate_scorer(
+        gate_scorer = matched_gate(matched, args.gate_checkpoint_path) if matched else get_or_create_gate_scorer(
             model_name=args.gate_model_name,
             checkpoint_path=None if args.untrained_gate else args.gate_checkpoint_path,
             max_length=args.gate_max_length,
@@ -2511,8 +2560,6 @@ def main(argv=None, matched=None, *, snapshots=None) -> None:
         }
 
         if matched:
-            if checkpoint["load_outcome"] != "strict_load_succeeded" or checkpoint["sha256"] != verified_gate(args.gate_checkpoint_path)["sha256"]:
-                raise ValueError("Unverified gate")
             settings.update(matched=matched)
             for k in ("anthropic_base_url", "ark_base_url", "las_anthropic_base_url", "las_ark_base_url",
                       "max_tokens", "las_max_tokens", "local_base_url", "las_local_base_url"):
@@ -2530,9 +2577,16 @@ def main(argv=None, matched=None, *, snapshots=None) -> None:
         history_tracker = AgentHistoryTracker()
         run.device = str(gate_scorer._device)
         configure_benchmark(run, args, settings, tasks, worker, router)
+
+        def restore_gate(path):
+            state = torch.load(path, map_location="cpu", weights_only=True)
+            if checkpoint.get("state_sha256") and _state_digest(state) != checkpoint["state_sha256"]:
+                raise ValueError("Saved gate weights differ from seeded initialization")
+            gate_scorer._model.load_state_dict(state, strict=True)
+
         run.save_router(
             lambda path: torch.save(gate_scorer._model.state_dict(), path),
-            lambda path: gate_scorer._model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True), strict=True),
+            restore_gate,
             snapshots=snapshots,
         )
         for record in run.records.values():
