@@ -15,6 +15,44 @@ PROTOCOL = "las-text-only-v1.2-three-v1"
 POOL = tuple(LOCAL_MODELS)
 CONDITIONS = ("original", "full-heterogeneous", *(f"homogeneous-{i}" for i in range(6)))
 WORKER, SCHEDULER = POOL[1], POOL[4]
+VARIANTS = {"trained": "trained-las-text-only", "untrained": "untrained-las-text-only"}
+GATE_REVISION = "12040accade4e8a0f71eabdb258fecc2e7e948be"
+
+
+def gate_profile(variant, seed, gate_seed=None):
+    """The comparison block and the random head initialization are distinct controls."""
+    if variant not in VARIANTS:
+        raise ValueError("Unknown LAS variant")
+    if variant == "trained":
+        if gate_seed is not None:
+            raise ValueError("--gate-seed requires --variant untrained")
+        return dict(method_variant=VARIANTS[variant])
+    gate_seed = seed if gate_seed is None else gate_seed
+    if type(gate_seed) is not int or not 0 <= gate_seed < 2**63:
+        raise ValueError("Expected a nonnegative 63-bit gate seed")
+    return dict(method_variant=VARIANTS[variant], gate_seed=gate_seed, gate_revision=GATE_REVISION)
+
+
+def check_campaign(campaign):
+    """Keep a single gate and cohort across dispatch, replay and offline aggregation."""
+    if "method_variant" not in campaign:  # Historical trained manifests stored it only on cells.
+        if any(c.get("method_variant") == VARIANTS["untrained"] for c in campaign["cells"]):
+            raise ValueError("Missing campaign variant")
+        return
+    identity = campaign["checkpoint"]
+    if campaign["method_variant"] == VARIANTS["untrained"]:
+        if (identity.get("condition") != "untrained_gate" or identity.get("seed") != campaign["gate_seed"]
+                or identity.get("base_revision") != GATE_REVISION or campaign["gate_revision"] != GATE_REVISION):
+            raise ValueError("Untrained campaign gate differs")
+        fingerprint = identity["state_sha256"]
+    elif campaign["method_variant"] == VARIANTS["trained"] and identity.get("condition") == "trained_gate":
+        fingerprint = identity["sha256"]
+    else:
+        raise ValueError("Campaign variant differs from gate")
+    fields = ("cohort", "method_variant", "seed", "gate_seed", "gate_revision", "operating_point")
+    for cell in campaign["cells"]:
+        if cell.get("gate_sha256") != fingerprint or any(cell.get(k) != campaign.get(k) for k in fields):
+            raise ValueError("Mixed campaign gates, variants or cohorts")
 
 
 def digest(value):
@@ -169,14 +207,14 @@ def bind_tasks(args, rows):
     return rows
 
 
-def profile(contract, cohort, track, ids, condition, seed, operating_point):
+def profile(contract, cohort, track, ids, condition, seed, operating_point, *, variant="trained", gate_seed=None):
     rule = contract["tracks"][track]
     return dict(
         protocol=PROTOCOL,
         choice_policy=choice_policy.POLICY if dataset_name(track) in choice_policy.TRACKS else None,
         **({"math_code_policy": math_code_policy.VERSION} if dataset_name(track) in math_code_policy.TRACKS else {}),
         project="LLM-as-Scheduler",
-        method_variant="trained-las-text-only",
+        **gate_profile(variant, seed, gate_seed),
         gate_application="code/public-format-signal"
         if dataset_name(track) in PLUS_NAMES
         else "non-code transfer unverified",
@@ -227,6 +265,9 @@ def profile(contract, cohort, track, ids, condition, seed, operating_point):
 
 def check_child(args):
     p = args.matched
+    untrained = p.get("method_variant") == VARIANTS["untrained"]
+    if untrained and (p.get("gate_revision") != GATE_REVISION or p.get("gate_seed") != args.gate_seed):
+        raise ValueError("Untrained gate initialization differs from plan")
     flags = (
         args.gate_model_name,
         args.gate_max_length,
@@ -238,7 +279,8 @@ def check_child(args):
     )
     if (
         flags != ("distilbert-base-uncased", 512, 0.803, 0.85, 0.07, 0.06, 0.02)
-        or args.untrained_gate
+        or args.untrained_gate != untrained
+        or not untrained and (args.gate_seed != 0 or "gate_seed" in p)
         or args.model_assignment is not None
         or args.probe
         or args.task_concurrency != 1

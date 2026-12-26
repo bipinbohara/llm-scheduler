@@ -591,28 +591,29 @@ class RunArtifacts:
         from las_mbpp.checkpoints import checkpoint_identity
 
         path = self.file("router.pth")
+        checkpoint = self.settings.get("checkpoint", {})
+        key = checkpoint.get("sha256") or checkpoint.get("state_sha256")
+        shared = snapshots.get(key) if snapshots is not None and key else None
         if self.router_snapshot is not None:
             actual = checkpoint_identity(path, 0)
             if actual["sha256"] != self.router_snapshot["sha256"]:
                 raise ValueError(f"Saved router snapshot has a different SHA-256: {path}")
             load_weights(path)
         else:
-            # Snapshot before any task can start. This also upgrades legacy runs on resume.
-            # One trained gate is reused by all cells in a sequential pilot. Keep each
-            # native snapshot path, but store the identical weights only once on disk.
-            key = self.settings.get("checkpoint", {}).get("sha256") if snapshots is not None else None
-            if key and key in snapshots:
-                source, digest = snapshots[key]
+            # Save once per effective gate, including when an earlier cell was resumed.
+            if shared and not path.exists():
+                source, digest = shared
                 os.link(source, path)
+                journals.sync_directory(path.parent)
                 data = checkpoint_identity(path, 0)
                 if data["sha256"] != digest:
-                    raise ValueError("Pilot router snapshot changed")
+                    raise ValueError("Campaign router snapshot changed")
             else:
                 atomic_write(path, write_weights)
                 data = checkpoint_identity(path, 0)
-                if key:
-                    snapshots[key] = path, data["sha256"]
             self.router_snapshot = {"file": path.name, "sha256": data["sha256"], "bytes": data["bytes"]}
+        if key and snapshots is not None:
+            snapshots.setdefault(key, (path, self.router_snapshot["sha256"]))
         self.log("Router snapshot " + json.dumps(self.router_snapshot))
         self.refresh_progress()
         self.refresh_snapshot()
@@ -916,7 +917,8 @@ class RunArtifacts:
             profile = saved["settings"].get("matched")
             if profile:
                 if (not self.matched or any(self.matched.get(k) != profile.get(k)
-                                            for k in ("protocol", "seed", "track", "condition", "operating_point",
+                                            for k in ("protocol", "cohort", "method_variant", "gate_seed", "gate_revision",
+                                                      "gate_sha256", "seed", "track", "condition", "operating_point",
                                                       "rule", "selection_sha256", "experiment_id"))):
                     raise ValueError("Replay matched protocol or identity changed")
                 if self.dataset in choice_policy.TRACKS:

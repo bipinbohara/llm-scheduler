@@ -191,7 +191,10 @@ def plus_reports(run_id, settings, items, records, source_sha256, grades, replay
         parser_version=runtime.get("code_sha256", settings.get("adapter_sha256")),
         math_code_policy=runtime.get("math_code_policy"), original_math_code_policy=settings.get("math_code_policy"),
         grader_version=runtime.get("grader_version"), sandbox=runtime.get("sandbox"),
-        checkpoint={k: checkpoint[k] for k in ("condition", "seed", "sha256", "load_outcome") if k in checkpoint},
+        cohort=profile.get("cohort"),
+        checkpoint={k: checkpoint[k] for k in (
+            "condition", "seed", "sha256", "state_sha256", "tokenizer_sha256", "base_revision", "load_outcome",
+        ) if k in checkpoint},
         source_sha256=source_sha256, grade_source="replay" if replay is not None else "original",
         original_grader_image=settings.get("grader_image"),
         original_grader_backend=settings.get("grader_backend"),
